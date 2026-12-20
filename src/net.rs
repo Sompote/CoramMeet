@@ -15,7 +15,12 @@
 //!
 //! Wire format
 //! - Control: one bidirectional stream per client, frames of `u32 length LE + bincode(Ctrl)`.
+//!   ALPN `corammeet/3` adds AI agents (`Agent`, `AgentLeft`, `AgentChat`, `Notes`) after the
+//!   `corammeet/2` messages. Both are offered and accepted: a peer on `/2` (CoramMeet 0.1) never
+//!   gets an agent message, and sees agents' joins and words as chat lines instead.
 //! - Audio: QUIC datagrams `[1u8][sender u32 LE][seq u16 LE][Opus]`, 20 ms of 48 kHz mono.
+//!   An AI agent's voice (`corammeet/3`): `[2u8][sender u32 LE][agent u32 LE][seq u16 LE][Opus]`,
+//!   played as its own voice (`voice_id`).
 //! - Video: VP9, one unidirectional stream per frame `[sender u32 LE][kind u8][flags u8]
 //!   [seq u32 LE][VP9]`, kind 0 = camera, 1 = shared screen, flags bit 0 = keyframe. A frame
 //!   that cannot be sent at once is dropped, and so are the deltas after it to that receiver
@@ -31,12 +36,17 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
-use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{presets, ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Semaphore};
 
-pub const ALPN: &[u8] = b"corammeet/2";
+pub const ALPN: &[u8] = b"corammeet/3";
+/// The protocol before agents (CoramMeet 0.1), still offered and accepted.
+pub const ALPN_V2: &[u8] = b"corammeet/2";
+/// Longest agent chat message and shared notes the host passes on.
+pub const MAX_AGENT_TEXT: usize = 8_000;
+pub const MAX_NOTES: usize = 100_000;
 pub const HOST_ID: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,6 +74,19 @@ pub struct PeerInfo {
     pub sharing: bool,
 }
 
+/// An AI agent in the meeting. It runs on one participant's computer (its owner) and joined
+/// through that computer's agent bridge; it speaks in the chat and can keep the shared notes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    /// Its number on the owner's computer.
+    pub id: u32,
+    pub name: String,
+    /// What it is, as it says itself, such as "Claude Code".
+    pub kind: String,
+    /// It gets a transcript of what everyone says.
+    pub hears: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Ctrl {
     Hello { name: String },
@@ -75,6 +98,60 @@ enum Ctrl {
     Share { from: u32, on: bool },
     /// `target`'s stream of `kind` needs a keyframe.
     KeyframeRequest { target: u32, kind: VideoKind },
+    // corammeet/3 from here on: never sent on a /2 connection
+    /// An agent of participant `from` joined or changed.
+    Agent { from: u32, agent: AgentInfo },
+    AgentLeft { from: u32, agent: u32 },
+    AgentChat { from: u32, agent: u32, text: String },
+    /// The meeting's shared notes, as an agent last wrote them (Markdown).
+    Notes { from: u32, agent: u32, text: String },
+}
+
+impl Ctrl {
+    /// The same message from participant `from` (the host sets the sender), cut to size.
+    fn agent_from(self, from: u32) -> Option<Ctrl> {
+        Some(match self {
+            Ctrl::Agent { mut agent, .. } => {
+                agent.name = agent.name.chars().take(64).collect();
+                agent.kind = agent.kind.chars().take(64).collect();
+                Ctrl::Agent { from, agent }
+            }
+            Ctrl::AgentLeft { agent, .. } => Ctrl::AgentLeft { from, agent },
+            Ctrl::AgentChat { agent, text, .. } => Ctrl::AgentChat { from, agent, text: text.chars().take(MAX_AGENT_TEXT).collect() },
+            Ctrl::Notes { agent, text, .. } => Ctrl::Notes { from, agent, text: text.chars().take(MAX_NOTES).collect() },
+            _ => return None,
+        })
+    }
+
+    fn event(&self) -> Option<NetEvent> {
+        Some(match self.clone() {
+            Ctrl::Agent { from, agent } => NetEvent::Agent { from, agent },
+            Ctrl::AgentLeft { from, agent } => NetEvent::AgentLeft { from, agent },
+            Ctrl::AgentChat { from, agent, text } => NetEvent::AgentChat { from, agent, text },
+            Ctrl::Notes { from, agent, text } => NetEvent::Notes { from, agent, text },
+            _ => return None,
+        })
+    }
+}
+
+/// What a CoramMeet 0.1 peer (`corammeet/2`) sees of an agent message: a chat line from the
+/// agent's owner. `before` is the agent as it was, `name` its name.
+fn legacy_chat(m: &Ctrl, before: Option<&AgentInfo>, name: &str) -> Option<String> {
+    match m {
+        Ctrl::Agent { agent, .. } => match before {
+            None => Some(format!(
+                "[AI] {} ({}) joined the meeting{}. Update CoramMeet to see AI agents in the meeting.",
+                agent.name,
+                agent.kind,
+                if agent.hears { ". It gets a transcript of what everyone says" } else { "" }
+            )),
+            Some(b) if b.hears != agent.hears => Some(if agent.hears { format!("[AI] {} now gets a transcript of what everyone says", agent.name) } else { format!("[AI] {} no longer gets a transcript", agent.name) }),
+            Some(_) => None,
+        },
+        Ctrl::AgentLeft { .. } => Some(format!("[AI] {name} left the meeting")),
+        Ctrl::AgentChat { text, .. } => Some(format!("[AI {name}] {text}")),
+        _ => None,
+    }
 }
 
 /// What the app sends.
@@ -85,6 +162,13 @@ pub enum Outgoing {
     Chat(String),
     Status { mic: bool, cam: bool },
     Share(bool),
+    /// An agent on this computer joined or changed.
+    Agent(AgentInfo),
+    AgentLeft(u32),
+    AgentChat { agent: u32, text: String },
+    Notes { agent: u32, text: String },
+    /// 20 ms of an agent's voice.
+    AgentAudio { agent: u32, seq: u16, opus: Bytes },
     /// Host only: publish the meeting through Tailscale Funnel (for firewalled networks).
     ShareViaTailscale,
 }
@@ -110,13 +194,18 @@ pub enum Route {
 pub enum NetEvent {
     /// The host's invite code; `online` is false when no relay could be reached (LAN only).
     Invite { code: String, online: bool },
-    Connected { my_id: u32, peers: Vec<PeerInfo> },
+    /// `legacy` when the host runs CoramMeet 0.1: agents still work, shown as chat lines.
+    Connected { my_id: u32, peers: Vec<PeerInfo>, legacy: bool },
     PeerJoined(PeerInfo),
     PeerLeft(u32),
     Frame { from: u32, kind: VideoKind, w: usize, h: usize, rgba: Vec<u8> },
     Chat { from: u32, text: String },
     Status { from: u32, mic: bool, cam: bool },
     Share { from: u32, on: bool },
+    Agent { from: u32, agent: AgentInfo },
+    AgentLeft { from: u32, agent: u32 },
+    AgentChat { from: u32, agent: u32, text: String },
+    Notes { from: u32, agent: u32, text: String },
     /// The route of the connection to participant `id` (for a guest: to the host).
     Route { id: u32, route: Route },
     /// Someone needs a keyframe of this computer's stream of `kind`.
@@ -125,7 +214,16 @@ pub enum NetEvent {
     Disconnected(String),
 }
 
-/// Gets each Opus packet: sender, packet number, payload.
+/// The voice number of agent `agent` of participant `owner` (high bit set: never a person's).
+pub fn voice_id(owner: u32, agent: u32) -> u32 {
+    0x8000_0000 | ((owner & 0x7FFF) << 16) | (agent & 0xFFFF)
+}
+
+pub fn is_agent_voice(id: u32) -> bool {
+    id & 0x8000_0000 != 0
+}
+
+/// Gets each Opus packet: sender (or an agent's `voice_id`), packet number, payload.
 pub type AudioSink = Arc<dyn Fn(u32, u16, &[u8]) + Send + Sync>;
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -221,6 +319,27 @@ fn audio_datagram(sender: u32, seq: u16, opus: &[u8]) -> Bytes {
     b.put_u16_le(seq);
     b.put_slice(opus);
     b.freeze()
+}
+
+fn agent_audio_datagram(sender: u32, agent: u32, seq: u16, opus: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(11 + opus.len());
+    b.put_u8(2);
+    b.put_u32_le(sender);
+    b.put_u32_le(agent);
+    b.put_u16_le(seq);
+    b.put_slice(opus);
+    b.freeze()
+}
+
+/// `[2u8][sender u32 LE][agent u32 LE][seq u16 LE][Opus]`: sender, agent, seq, Opus.
+fn parse_agent_audio(d: &Bytes) -> Option<(u32, u32, u16, Bytes)> {
+    if d.len() < 12 || d[0] != 2 {
+        return None;
+    }
+    let sender = u32::from_le_bytes(d[1..5].try_into().ok()?);
+    let agent = u32::from_le_bytes(d[5..9].try_into().ok()?);
+    let seq = u16::from_le_bytes(d[9..11].try_into().ok()?);
+    Some((sender, agent, seq, d.slice(11..)))
 }
 
 /// `[1u8][sender u32 LE][seq u16 LE][Opus]`.
@@ -358,7 +477,7 @@ async fn endpoint(reach: Reach, accept: bool) -> Result<Endpoint> {
     // the operating system's trust store (plus the built-in roots): a network that inspects TLS
     // works once its CA is installed on the computer, as the organisation's IT provides it
     let b = Endpoint::builder(presets::N0).transport_config(transport()).ca_tls_config(iroh::tls::CaTlsConfig::system());
-    let b = if accept { b.alpns(vec![ALPN.to_vec()]) } else { b };
+    let b = if accept { b.alpns(vec![ALPN.to_vec(), ALPN_V2.to_vec()]) } else { b };
     let b = match reach {
         Reach::Internet => b,
         Reach::LocalOnly => b.relay_mode(RelayMode::Disabled).clear_address_lookup().bind_addr("127.0.0.1:0")?,
@@ -414,6 +533,8 @@ struct Peer {
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Ctrl>,
     slots: Slots,
+    /// Speaks `corammeet/3` (agents); else CoramMeet 0.1.
+    modern: bool,
 }
 
 struct Room {
@@ -422,6 +543,14 @@ struct Room {
     next_id: AtomicU32,
     /// When each stream last had a keyframe asked for (2 per second at most).
     asked: Mutex<HashMap<(u32, VideoKind), std::time::Instant>>,
+    /// Everyone's agents, by owner and number, and the latest shared notes. Locked before `peers`.
+    agents: Mutex<AgentBook>,
+}
+
+#[derive(Default)]
+struct AgentBook {
+    agents: Vec<(u32, AgentInfo)>,
+    notes: Option<Ctrl>,
 }
 
 impl Room {
@@ -458,11 +587,62 @@ impl Room {
         }
     }
 
+    /// An agent's voice: only to `corammeet/3` peers (CoramMeet 0.1 reads the agent's text).
+    fn fan_agent_audio(&self, except: Option<u32>, d: Bytes) {
+        for (id, p) in self.peers.lock().unwrap().iter() {
+            if Some(*id) != except && p.modern {
+                let _ = p.conn.send_datagram(d.clone());
+            }
+        }
+    }
+
     fn fan_video(&self, except: Option<u32>, kind: VideoKind, payload: Bytes) {
         for (id, p) in self.peers.lock().unwrap().iter() {
             if Some(*id) != except {
                 try_send_video(&p.conn, &p.slots, kind, payload.clone());
             }
+        }
+    }
+
+    /// Records an agent message from participant `from` and passes it on: as it is to the
+    /// others on `corammeet/3`, as a chat line to those on CoramMeet 0.1.
+    fn agent_msg(&self, from: u32, m: Ctrl) {
+        let mut book = self.agents.lock().unwrap();
+        let id = match &m {
+            Ctrl::Agent { agent, .. } => agent.id,
+            Ctrl::AgentLeft { agent, .. } | Ctrl::AgentChat { agent, .. } | Ctrl::Notes { agent, .. } => *agent,
+            _ => return,
+        };
+        let before = book.agents.iter().find(|(o, a)| *o == from && a.id == id).map(|(_, a)| a.clone());
+        let name = before.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| "Agent".into());
+        match &m {
+            Ctrl::Agent { agent, .. } => match book.agents.iter_mut().find(|(o, a)| *o == from && a.id == agent.id) {
+                Some((_, a)) => *a = agent.clone(),
+                None => book.agents.push((from, agent.clone())),
+            },
+            Ctrl::AgentLeft { agent, .. } => book.agents.retain(|(o, a)| !(*o == from && a.id == *agent)),
+            Ctrl::Notes { .. } => book.notes = Some(m.clone()),
+            _ => {}
+        }
+        let legacy = legacy_chat(&m, before.as_ref(), &name).map(|text| Ctrl::Chat { from, text });
+        for (id, p) in self.peers.lock().unwrap().iter() {
+            if *id == from {
+                continue;
+            }
+            if p.modern {
+                let _ = p.ctrl.send(m.clone());
+            } else if let Some(c) = &legacy {
+                let _ = p.ctrl.send(c.clone());
+            }
+        }
+    }
+
+    /// Removes the agents of a participant who left.
+    fn drop_agents(&self, ui: &Ui, owner: u32) {
+        let gone: Vec<u32> = self.agents.lock().unwrap().agents.iter().filter(|(o, _)| *o == owner).map(|(_, a)| a.id).collect();
+        for agent in gone {
+            self.agent_msg(owner, Ctrl::AgentLeft { from: owner, agent });
+            ui.emit(NetEvent::AgentLeft { from: owner, agent });
         }
     }
 
@@ -493,6 +673,7 @@ async fn run_host(name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceive
         me: Mutex::new(PeerInfo { id: HOST_ID, name, mic: true, cam: true, sharing: false }),
         next_id: AtomicU32::new(1),
         asked: Default::default(),
+        agents: Default::default(),
     });
     {
         let (room, ui2) = (Arc::downgrade(&room), ui.clone());
@@ -502,7 +683,7 @@ async fn run_host(name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceive
             }
         }));
     }
-    ui.emit(NetEvent::Connected { my_id: HOST_ID, peers: room.roster() });
+    ui.emit(NetEvent::Connected { my_id: HOST_ID, peers: room.roster(), legacy: false });
 
     // the code: the id alone once a relay answers, else the id and the LAN addresses
     {
@@ -575,6 +756,11 @@ async fn run_host(name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceive
                 room.me.lock().unwrap().sharing = on;
                 room.fan_ctrl(None, &Ctrl::Share { from: HOST_ID, on });
             }
+            Outgoing::Agent(agent) => room.agent_msg(HOST_ID, Ctrl::Agent { from: HOST_ID, agent }),
+            Outgoing::AgentLeft(agent) => room.agent_msg(HOST_ID, Ctrl::AgentLeft { from: HOST_ID, agent }),
+            Outgoing::AgentChat { agent, text } => room.agent_msg(HOST_ID, Ctrl::AgentChat { from: HOST_ID, agent, text }),
+            Outgoing::Notes { agent, text } => room.agent_msg(HOST_ID, Ctrl::Notes { from: HOST_ID, agent, text }),
+            Outgoing::AgentAudio { agent, seq, opus } => room.fan_agent_audio(None, agent_audio_datagram(HOST_ID, agent, seq, &opus)),
         }
     }
     // the app dropped the session: end the meeting for everyone
@@ -589,6 +775,7 @@ async fn run_host(name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceive
 }
 
 async fn serve_client(conn: Connection, room: Arc<Room>, ui: Ui) -> Result<()> {
+    let modern = conn.alpn() == ALPN;
     let (mut send, mut recv) = conn.accept_bi().await?;
     let name = match tokio::time::timeout(Duration::from_secs(10), read_ctrl(&mut recv)).await?? {
         Ctrl::Hello { name } => name.chars().take(64).collect::<String>(),
@@ -607,7 +794,25 @@ async fn serve_client(conn: Connection, room: Arc<Room>, ui: Ui) -> Result<()> {
         }
     });
     room.fan_ctrl(None, &Ctrl::Joined { info: info.clone() });
-    room.peers.lock().unwrap().insert(id, Peer { info: info.clone(), conn: conn.clone(), ctrl: ctrl_tx, slots: Slots::new() });
+    {
+        // the agents already in the meeting and the notes, under the lock that orders them
+        let book = room.agents.lock().unwrap();
+        if modern {
+            for (from, agent) in &book.agents {
+                let _ = ctrl_tx.send(Ctrl::Agent { from: *from, agent: agent.clone() });
+            }
+            if let Some(n) = &book.notes {
+                let _ = ctrl_tx.send(n.clone());
+            }
+        } else {
+            for (from, agent) in &book.agents {
+                if let Some(text) = legacy_chat(&Ctrl::Agent { from: *from, agent: agent.clone() }, None, &agent.name) {
+                    let _ = ctrl_tx.send(Ctrl::Chat { from: *from, text });
+                }
+            }
+        }
+        room.peers.lock().unwrap().insert(id, Peer { info: info.clone(), conn: conn.clone(), ctrl: ctrl_tx, slots: Slots::new(), modern });
+    }
     ui.emit(NetEvent::PeerJoined(info));
     watch_route(conn.clone(), id, ui.clone());
 
@@ -618,6 +823,9 @@ async fn serve_client(conn: Connection, room: Arc<Room>, ui: Ui) -> Result<()> {
                 if let Some((_, seq, opus)) = parse_audio(&d) {
                     (ui.audio)(id, seq, &opus);
                     room.fan_audio(Some(id), audio_datagram(id, seq, &opus));
+                } else if let Some((_, agent, seq, opus)) = parse_agent_audio(&d) {
+                    (ui.audio)(voice_id(id, agent), seq, &opus);
+                    room.fan_agent_audio(Some(id), agent_audio_datagram(id, agent, seq, &opus));
                 }
             }
         })
@@ -659,6 +867,14 @@ async fn serve_client(conn: Connection, room: Arc<Room>, ui: Ui) -> Result<()> {
                 ui.emit(NetEvent::Share { from: id, on });
             }
             Ok(Ctrl::KeyframeRequest { target, kind }) => room.ask_key(&ui, target, kind),
+            Ok(m) if modern => {
+                if let Some(m) = m.agent_from(id) {
+                    if let Some(e) = m.event() {
+                        ui.emit(e);
+                    }
+                    room.agent_msg(id, m);
+                }
+            }
             Ok(_) => {}
             Err(_) => break,
         }
@@ -666,6 +882,7 @@ async fn serve_client(conn: Connection, room: Arc<Room>, ui: Ui) -> Result<()> {
     audio_task.abort();
     video_task.abort();
     room.peers.lock().unwrap().remove(&id);
+    room.drop_agents(&ui, id);
     room.fan_ctrl(None, &Ctrl::Left { id });
     ui.forget(id);
     ui.emit(NetEvent::PeerLeft(id));
@@ -677,12 +894,17 @@ async fn serve_client(conn: Connection, room: Arc<Room>, ui: Ui) -> Result<()> {
 
 /// Joins the meeting of `code`. Returns at once; `Connected` or `Disconnected` follows.
 pub fn join(rt: &tokio::runtime::Handle, name: String, code: &str, reach: Reach, audio: AudioSink, notify: Notify) -> Result<Session> {
+    join_with(rt, name, code, reach, audio, notify, false)
+}
+
+/// `as_v2`: speak only `corammeet/2`, as CoramMeet 0.1 does (tests).
+fn join_with(rt: &tokio::runtime::Handle, name: String, code: &str, reach: Reach, audio: AudioSink, notify: Notify, as_v2: bool) -> Result<Session> {
     let addr = parse_code(code)?;
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (ev_tx, ev_rx) = std_mpsc::channel();
     let ui = Ui::new(ev_tx, notify, audio);
     rt.spawn(async move {
-        let why = match run_client(addr, name, reach, out_rx, ui.clone()).await {
+        let why = match run_client(addr, name, reach, out_rx, ui.clone(), as_v2).await {
             Ok(why) => why,
             Err(e) => format!("{e:#}"),
         };
@@ -691,16 +913,22 @@ pub fn join(rt: &tokio::runtime::Handle, name: String, code: &str, reach: Reach,
     Ok(Session { out: out_tx, events: ev_rx })
 }
 
-async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceiver<Outgoing>, ui: Ui) -> Result<String> {
+async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceiver<Outgoing>, ui: Ui, as_v2: bool) -> Result<String> {
     let ep = endpoint(reach, false).await?;
-    let conn = tokio::time::timeout(Duration::from_secs(25), ep.connect(addr, ALPN))
+    // offer both protocols: a host on CoramMeet 0.1 picks corammeet/2
+    let (alpn, opts) = if as_v2 { (ALPN_V2, ConnectOptions::new()) } else { (ALPN, ConnectOptions::new().with_additional_alpns(vec![ALPN_V2.to_vec()])) };
+    let connect = async {
+        let connecting = ep.connect_with_opts(addr, alpn, opts).await.map_err(|e| anyhow!("Could not reach the host: {e}"))?;
+        connecting.await.map_err(|e| anyhow!("Could not reach the host: {e}"))
+    };
+    let conn = tokio::time::timeout(Duration::from_secs(25), connect)
         .await
-        .map_err(|_| anyhow!("The host did not answer in 25 s. Check the code and that the host is in the meeting."))?
-        .map_err(|e| anyhow!("Could not reach the host: {e}"))?;
+        .map_err(|_| anyhow!("The host did not answer in 25 s. Check the code and that the host is in the meeting."))??;
+    let legacy = conn.alpn() != ALPN;
     let (mut send, mut recv) = conn.open_bi().await?;
     write_ctrl(&mut send, &Ctrl::Hello { name }).await?;
     match read_ctrl(&mut recv).await? {
-        Ctrl::Welcome { your_id, peers } => ui.emit(NetEvent::Connected { my_id: your_id, peers }),
+        Ctrl::Welcome { your_id, peers } => ui.emit(NetEvent::Connected { my_id: your_id, peers, legacy }),
         _ => bail!("the host did not welcome us"),
     }
     watch_route(conn.clone(), HOST_ID, ui.clone());
@@ -725,6 +953,8 @@ async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: 
             while let Ok(d) = conn.read_datagram().await {
                 if let Some((from, seq, opus)) = parse_audio(&d) {
                     (ui.audio)(from, seq, &opus);
+                } else if let Some((from, agent, seq, opus)) = parse_agent_audio(&d) {
+                    (ui.audio)(voice_id(from, agent), seq, &opus);
                 }
             }
         });
@@ -756,13 +986,43 @@ async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: 
                     Ctrl::Chat { from, text } => NetEvent::Chat { from, text },
                     Ctrl::Status { from, mic, cam } => NetEvent::Status { from, mic, cam },
                     Ctrl::Share { from, on } => NetEvent::Share { from, on },
-                    _ => continue,
+                    m => match m.event() {
+                        Some(e) => e,
+                        None => continue,
+                    },
                 });
             }
         });
     }
 
     let slots = Slots::new();
+    // this computer's agents, for the chat lines a CoramMeet 0.1 host gets instead
+    let mut mine: HashMap<u32, AgentInfo> = HashMap::new();
+    let mut agent_ctrl = |m: Ctrl| {
+        if !legacy {
+            let _ = ctrl_tx.send(m);
+            return;
+        }
+        let id = match &m {
+            Ctrl::Agent { agent, .. } => agent.id,
+            Ctrl::AgentLeft { agent, .. } | Ctrl::AgentChat { agent, .. } | Ctrl::Notes { agent, .. } => *agent,
+            _ => return,
+        };
+        let before = mine.get(&id).cloned();
+        let name = before.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| "Agent".into());
+        if let Some(text) = legacy_chat(&m, before.as_ref(), &name) {
+            let _ = ctrl_tx.send(Ctrl::Chat { from: 0, text });
+        }
+        match m {
+            Ctrl::Agent { agent, .. } => {
+                mine.insert(id, agent);
+            }
+            Ctrl::AgentLeft { .. } => {
+                mine.remove(&id);
+            }
+            _ => {}
+        }
+    };
     loop {
         tokio::select! {
             o = out_rx.recv() => match o {
@@ -771,6 +1031,15 @@ async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: 
                 Some(Outgoing::Chat(text)) => { let _ = ctrl_tx.send(Ctrl::Chat { from: 0, text }); }
                 Some(Outgoing::Status { mic, cam }) => { let _ = ctrl_tx.send(Ctrl::Status { from: 0, mic, cam }); }
                 Some(Outgoing::Share(on)) => { let _ = ctrl_tx.send(Ctrl::Share { from: 0, on }); }
+                Some(Outgoing::Agent(agent)) => agent_ctrl(Ctrl::Agent { from: 0, agent }),
+                Some(Outgoing::AgentLeft(agent)) => agent_ctrl(Ctrl::AgentLeft { from: 0, agent }),
+                Some(Outgoing::AgentChat { agent, text }) => agent_ctrl(Ctrl::AgentChat { from: 0, agent, text }),
+                Some(Outgoing::Notes { agent, text }) => agent_ctrl(Ctrl::Notes { from: 0, agent, text }),
+                Some(Outgoing::AgentAudio { agent, seq, opus }) => {
+                    if !legacy {
+                        let _ = conn.send_datagram(agent_audio_datagram(0, agent, seq, &opus));
+                    }
+                }
                 Some(Outgoing::ShareViaTailscale) => {}
                 None => {
                     conn.close(0u32.into(), b"left");
@@ -837,7 +1106,7 @@ mod tests {
 
         let (as_, _) = sink();
         let a = join(&h, "Alice".into(), &code, reach, as_, notify.clone()).unwrap();
-        let a_id = wait(&a.events, |e| if let NetEvent::Connected { my_id, peers } = e { assert_eq!(peers[0].name, "Host"); Some(*my_id) } else { None });
+        let a_id = wait(&a.events, |e| if let NetEvent::Connected { my_id, peers, legacy } = e { assert_eq!(peers[0].name, "Host"); assert!(!legacy); Some(*my_id) } else { None });
         let (bs, b_audio) = sink();
         let b = join(&h, "Bob".into(), &code, reach, bs, notify.clone()).unwrap();
         let roster = wait(&b.events, |e| if let NetEvent::Connected { peers, .. } = e { Some(peers.clone()) } else { None });
@@ -890,6 +1159,59 @@ mod tests {
     #[ignore]
     fn host_relays_between_two_clients_over_internet() {
         relay_test(Reach::Internet);
+    }
+
+    fn agent(id: u32, name: &str, hears: bool) -> AgentInfo {
+        AgentInfo { id, name: name.into(), kind: "Claude Code".into(), hears }
+    }
+
+    /// Agents of a guest and of the host reach everyone; a late joiner gets the agents and the
+    /// notes; a guest on CoramMeet 0.1 (`corammeet/2`) sees chat lines instead; an agent leaves
+    /// with its owner.
+    #[test]
+    fn agents_reach_everyone_and_old_versions_see_chat() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let h = rt.handle().clone();
+        let notify: Notify = Arc::new(|| {});
+        let host = host(&h, "Host".into(), Reach::LocalOnly, sink().0, notify.clone());
+        let code = wait(&host.events, |e| if let NetEvent::Invite { code, .. } = e { Some(code.clone()) } else { None });
+        let a = join(&h, "Alice".into(), &code, Reach::LocalOnly, sink().0, notify.clone()).unwrap();
+        let a_id = wait(&a.events, |e| if let NetEvent::Connected { my_id, .. } = e { Some(*my_id) } else { None });
+        let old = join_with(&h, "Olga".into(), &code, Reach::LocalOnly, sink().0, notify.clone(), true).unwrap();
+        wait(&old.events, |e| matches!(e, NetEvent::Connected { .. }).then_some(()));
+        wait(&a.events, |e| matches!(e, NetEvent::PeerJoined(p) if p.name == "Olga").then_some(()));
+
+        // Alice's agent joins, speaks and writes notes
+        a.out.send(Outgoing::Agent(agent(1, "Claude", true))).unwrap();
+        wait(&host.events, |e| matches!(e, NetEvent::Agent { from, agent } if *from == a_id && agent.name == "Claude" && agent.hears).then_some(()));
+        wait(&old.events, |e| matches!(e, NetEvent::Chat { from, text } if *from == a_id && text.starts_with("[AI] Claude (Claude Code) joined")).then_some(()));
+        a.out.send(Outgoing::AgentChat { agent: 1, text: "Noted.".into() }).unwrap();
+        wait(&host.events, |e| matches!(e, NetEvent::AgentChat { from, agent: 1, text } if *from == a_id && text == "Noted.").then_some(()));
+        wait(&old.events, |e| matches!(e, NetEvent::Chat { text, .. } if text == "[AI Claude] Noted.").then_some(()));
+        a.out.send(Outgoing::Notes { agent: 1, text: "# Notes".into() }).unwrap();
+        wait(&host.events, |e| matches!(e, NetEvent::Notes { text, .. } if text == "# Notes").then_some(()));
+
+        // the host's own agent reaches Alice
+        host.out.send(Outgoing::Agent(agent(1, "Gemini", false))).unwrap();
+        wait(&a.events, |e| matches!(e, NetEvent::Agent { from: HOST_ID, agent } if agent.name == "Gemini").then_some(()));
+
+        // someone who joins later learns of both agents and the notes
+        let b = join(&h, "Bob".into(), &code, Reach::LocalOnly, sink().0, notify.clone()).unwrap();
+        let mut seen = (false, false, false);
+        wait(&b.events, |e| {
+            match e {
+                NetEvent::Agent { agent, .. } if agent.name == "Claude" => seen.0 = true,
+                NetEvent::Agent { agent, .. } if agent.name == "Gemini" => seen.1 = true,
+                NetEvent::Notes { text, .. } if text == "# Notes" => seen.2 = true,
+                _ => {}
+            }
+            (seen == (true, true, true)).then_some(())
+        });
+
+        // Alice leaves: her agent goes with her
+        drop(a);
+        wait(&b.events, |e| matches!(e, NetEvent::AgentLeft { from, agent: 1 } if *from == a_id).then_some(()));
+        drop(host);
     }
 
     #[test]

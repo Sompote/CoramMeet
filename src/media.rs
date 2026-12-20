@@ -366,14 +366,16 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn start(mixer: Arc<Mixer>, out: UnboundedSender<Outgoing>, mic_on: Arc<AtomicBool>) -> Audio {
+    /// `tap` also gets the microphone's 20 ms frames (48 kHz) while it is on: the agents'
+    /// transcript.
+    pub fn start(mixer: Arc<Mixer>, out: UnboundedSender<Outgoing>, mic_on: Arc<AtomicBool>, tap: Option<MicTap>) -> Audio {
         let host = cpal::default_host();
         let mut problems = Vec::new();
         let mic_level = Arc::new(AtomicU32::new(0));
         let (input, input_name) = match host.default_input_device() {
             Some(d) => {
                 let name = d.name().unwrap_or_else(|_| "Microphone".into());
-                match build_input(&d, out, mic_on, mic_level.clone()) {
+                match build_input(&d, out, mic_on, mic_level.clone(), tap) {
                     Ok(s) => (Some(s), name),
                     Err(e) => {
                         problems.push(format!("Microphone: {e}"));
@@ -452,7 +454,10 @@ pub fn opus_encoder() -> anyhow::Result<ropus::Encoder> {
         .map_err(|e| anyhow::anyhow!("Opus encoder: {e:?}"))
 }
 
-fn build_input(d: &cpal::Device, out: UnboundedSender<Outgoing>, on: Arc<AtomicBool>, level: Arc<AtomicU32>) -> anyhow::Result<cpal::Stream> {
+/// Gets the microphone's frames.
+pub type MicTap = Arc<dyn Fn(&[i16]) + Send + Sync>;
+
+fn build_input(d: &cpal::Device, out: UnboundedSender<Outgoing>, on: Arc<AtomicBool>, level: Arc<AtomicU32>, tap: Option<MicTap>) -> anyhow::Result<cpal::Stream> {
     let cfg = d.default_input_config()?;
     let fmt = cfg.sample_format();
     let cfg: cpal::StreamConfig = cfg.into();
@@ -464,6 +469,9 @@ fn build_input(d: &cpal::Device, out: UnboundedSender<Outgoing>, on: Arc<AtomicB
     let mut emit = move |frame: Vec<i16>, peak: f32| {
         level.store(peak.to_bits(), Ordering::Relaxed);
         if on.load(Ordering::Relaxed) {
+            if let Some(t) = &tap {
+                t(&frame);
+            }
             if let Ok(n) = enc.encode(&frame, &mut packet) {
                 let _ = out.send(Outgoing::Audio { seq, opus: Bytes::copy_from_slice(&packet[..n]) });
                 seq = seq.wrapping_add(1);

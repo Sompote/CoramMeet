@@ -36,9 +36,19 @@ cargo run --release
 
 1. **Host:** type your name and click **Start meeting**. Copy the invite code from the top bar: a 64-character key such as `ae58ff88…02b6`.
 2. **Guests:** paste the code and click **Join**. They can be on the same Wi-Fi or anywhere on the internet, and nobody installs Tailscale, forwards a port or makes an account.
-3. **In the meeting:** Mute, Stop video, **Share screen** (pick a screen if there is more than one), People (which also shows whether each link is *Direct* or *Relayed*, and its latency), Chat, and Leave or End meeting.
+3. **In the meeting:** Mute, Stop video, **Share screen** (pick a screen if there is more than one), People (which also shows whether each link is *Direct* or *Relayed*, and its latency), Chat, **Agents**, and Leave or End meeting.
 
 On macOS the first run asks for camera and microphone access. Screen sharing needs **Screen Recording** permission (System Settings › Privacy & Security), followed by a restart of the app.
+
+## AI agents
+
+**Voice bots:** ChatGPT, Grok and Claude join as voice participants with your own API key. Say "ChatGPT, what's the weather in Bangkok?" and it answers out loud and in the chat. ChatGPT uses OpenAI's Realtime API and Grok uses xAI's Grok Voice Agent API, so both hear the question itself. Claude uses Anthropic's Messages API with web search and speaks with text-to-speech. All three have a weather tool.
+
+**Your own agents:** the AI agents on your computer can join a meeting: Claude Code, Codex CLI, Gemini CLI and other MCP apps, a local model through a script (`tools/agent_ollama.py`), or your own program. They follow the chat and, if you turn it on, a transcript of what people say. They answer when someone writes `@Name` (out loud too, if they choose), speak up when it helps, and keep shared notes that everyone sees. CoramMeet has no AI of its own: each agent brings its own model and tools.
+
+Under **Agents** in a meeting, tick **Let AI agents on this computer join**, copy the setup line for your agent, and ask it to join. The bridge is local only (`127.0.0.1`), needs a token, and refuses web pages. Everyone sees each agent join, whose computer runs it, and **AI listening** in the top bar while one gets a transcript. Speech to text goes to a server with OpenAI's audio API: a local one such as speaches keeps the audio on your computer. Details: [docs/agents.md](docs/agents.md).
+
+![Chat with an AI agent answering a question](docs/screenshots/agents-chat.png)
 
 ## How it works
 
@@ -49,11 +59,13 @@ On macOS the first run asks for camera and microphone access. Screen sharing nee
 | Voice | Opus (`ropus`, 48 kHz mono, 20 ms, 32 kbit/s, in-band FEC) over QUIC datagrams, one WebRTC NetEq per participant (`neteq`: adaptive jitter buffer, loss concealment, time stretching) |
 | Video | VP9 (`videocall-codecs`, pure Rust). Camera 640×360 at 15 fps and about 400 kbit/s; screen up to 1920 px at 5 fps with a finer quantiser for text, sent only when the screen changes |
 | Video robustness | Per-stream sequence numbers and key/delta flags. A receiver reorders, decodes only from a keyframe, and asks for one after a gap. The host rate-limits requests to 2/s per stream, and after a send drop it holds back deltas to that receiver until the next keyframe |
+| Voice bots | OpenAI Realtime and xAI Grok Voice Agent over WebSocket (`tokio-websockets`, 24 kHz PCM, manual turns: a bot answers only when named), Claude through the official Rust SDK (`anthropic`). Each agent's voice is its own Opus stream (datagram tag 2), and text-to-speech is the OS voice or an OpenAI-compatible `/audio/speech` server |
+| AI agents | A local bridge (`127.0.0.1`, token): MCP over HTTP at `/mcp`, MCP over stdio with `CoramMeet --mcp`, and JSON at `/v1/`. Agents' joins, messages and notes travel in the meeting as `corammeet/3` control messages, and as chat lines to CoramMeet 0.1. The transcript is cut per speaker at pauses and sent to an OpenAI-compatible `/audio/transcriptions` server |
 | UI | egui / eframe 0.31 in the Tellus theme |
 
 The media pipeline (Opus and NetEq, VP9, keyframe discipline) is adopted from [videocall-rs](https://github.com/security-union/videocall-rs) (MIT/Apache-2.0; `neteq` and `videocall-codecs` also BSD-3 for their WebRTC/libvpx-derived parts). Everything builds as pure Rust, with no C codec libraries.
 
-Files: `src/net.rs` (protocol, host relay, client, routes), `src/funnel.rs` (own relay + Tailscale Funnel), `src/video.rs` (VP9, colour conversion, decoder threads), `src/media.rs` (camera, screen, Opus capture, NetEq mixer), `src/app.rs` (screens), `src/widgets.rs` and `src/theme.rs` (Tellus design language).
+Files: `src/net.rs` (protocol, host relay, client, routes), `src/bridge.rs` (the agent bridge: MCP and HTTP), `src/transcribe.rs` (speech to text for agents), `src/bots.rs` (ChatGPT, Grok and Claude voice bots, tools), `src/voice.rs` (agents' voices, text to speech), `src/funnel.rs` (own relay + Tailscale Funnel), `src/video.rs` (VP9, colour conversion, decoder threads), `src/media.rs` (camera, screen, Opus capture, NetEq mixer), `src/app.rs` (screens), `src/widgets.rs` and `src/theme.rs` (Tellus design language).
 
 ## Limits
 
@@ -68,9 +80,9 @@ Files: `src/net.rs` (protocol, host relay, client, routes), `src/funnel.rs` (own
 ## Tests and screenshots
 
 ```
-cargo test --release                                   # 8 tests, offline
+cargo test --release                                   # 26 tests, offline
 cargo test --release over_internet -- --ignored        # through n0 lookup/relays
-CORAMMEET_SHOT=out.png CORAMMEET_SCENE=home|call|people|share [CORAMMEET_LIGHT=1] ./target/release/corammeet
+CORAMMEET_SHOT=out.png CORAMMEET_SCENE=home|call|people|share|agents|agents-chat [CORAMMEET_LIGHT=1] ./target/release/corammeet
 ```
 
 The tests cover:
@@ -80,3 +92,8 @@ The tests cover:
 - **Colour:** conversion round trip.
 - **Codes:** invite-code parsing, including Funnel relay URLs.
 - **Own relay:** a guest that knows only the host's id and relay URL reaches the host through the host's embedded relay.
+- **Agents in the meeting:** a guest's and the host's agents reach everyone, a late joiner gets them and the notes, a CoramMeet 0.1 guest sees chat lines, and an agent leaves with its owner.
+- **Agent bridge:** the token, web-page and host checks; a script joining, waiting for events, speaking; an MCP session (initialize, tools, join, read, notes, end); `--mcp` forwarding and reopening sessions.
+- **Transcript:** utterances cut at pauses and at 25 s, the WAV file, and Opus speech through a stand-in server coming back as a speaker's line.
+- **Voice bots:** the realtime session set-up (manual turns, 24 kHz, the weather tool), a spoken question sent as 24 kHz audio, and a bot against a stand-in realtime server (its voice played, its words posted, the older event names not played twice).
+- **Voices:** WAV reading, resampling, and an agent's speech played as 20 ms Opus packets in real time.
