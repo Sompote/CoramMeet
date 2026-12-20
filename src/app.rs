@@ -9,10 +9,12 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions};
 use serde::{Deserialize, Serialize};
 
+use crate::bots::{self, Ask, Bot, BotConfig, BotEvent, Provider};
 use crate::bridge::{self, Bridge, Cmd};
 use crate::media::{self, Audio, Mixer, Preview, Shared};
 use crate::net::{self, AgentInfo, NetEvent, Outgoing, PeerInfo, Session, VideoKind};
 use crate::transcribe::{self, SttConfig, SttEvent, Transcriber};
+use crate::voice::{TtsConfig, Voice};
 use crate::theme::{self, medium_font, Tokens};
 use crate::widgets::{self as w, Icon};
 
@@ -48,6 +50,20 @@ struct Settings {
     stt_key: String,
     #[serde(default)]
     stt_remember_key: bool,
+    /// Agents' voice: empty URL is the computer's own voice.
+    #[serde(default)]
+    tts_url: String,
+    #[serde(default)]
+    tts_model: String,
+    #[serde(default)]
+    tts_voice: String,
+    #[serde(default)]
+    tts_key: String,
+    /// The voice bots as last set up, one per provider; keys only with `remember_keys`.
+    #[serde(default)]
+    bots: Vec<BotConfig>,
+    #[serde(default)]
+    remember_keys: bool,
 }
 
 fn default_agent_port() -> u16 {
@@ -57,6 +73,18 @@ fn default_agent_port() -> u16 {
 impl Settings {
     fn stt(&self, key: &str) -> SttConfig {
         SttConfig { url: self.stt_url.clone(), model: self.stt_model.clone(), key: key.to_string(), language: self.stt_language.clone() }
+    }
+
+    fn tts(&self) -> TtsConfig {
+        TtsConfig { url: self.tts_url.clone(), model: self.tts_model.clone(), voice: self.tts_voice.clone(), key: self.tts_key.clone() }
+    }
+
+    /// The set-up of a provider's bot, made on first use (with the key from the environment).
+    fn bot_mut(&mut self, p: Provider) -> &mut BotConfig {
+        if !self.bots.iter().any(|b| b.provider == p) {
+            self.bots.push(BotConfig { provider: p, name: p.label().into(), model: p.default_model().into(), voice: p.default_voice().into(), key: std::env::var(p.key_env()).unwrap_or_default(), url: String::new() });
+        }
+        self.bots.iter_mut().find(|b| b.provider == p).unwrap()
     }
 }
 
@@ -80,6 +108,12 @@ impl Default for Settings {
             stt_language: String::new(),
             stt_key: String::new(),
             stt_remember_key: false,
+            tts_url: String::new(),
+            tts_model: String::new(),
+            tts_voice: String::new(),
+            tts_key: String::new(),
+            bots: Vec::new(),
+            remember_keys: false,
         }
     }
 }
@@ -108,6 +142,12 @@ fn save_settings(s: &Settings) {
         let mut s = s.clone();
         if !s.stt_remember_key {
             s.stt_key.clear();
+        }
+        if !s.remember_keys {
+            s.tts_key.clear();
+            for b in &mut s.bots {
+                b.key.clear();
+            }
         }
         let _ = std::fs::write(&p, serde_json::to_vec_pretty(&s).unwrap_or_default());
         // the file holds the bridge's token: for this user only
@@ -208,7 +248,21 @@ struct Call {
     hears: bool,
     /// The transcript so far: when, who, what.
     transcript: Vec<(String, String, String)>,
+    /// The meeting lately (speech, chat, agents), as context for a voice bot.
+    recent: std::collections::VecDeque<String>,
+    rt: tokio::runtime::Handle,
+    /// The voices of this computer's agents and bots, by agent number.
+    voices: std::collections::HashMap<u32, Voice>,
+    /// The voice bots in the meeting, their news, and what went wrong.
+    bots: Vec<Bot>,
+    bot_tx: std_mpsc::Sender<BotEvent>,
+    bot_events: std_mpsc::Receiver<BotEvent>,
+    bot_problems: std::collections::HashMap<u32, String>,
+    tts: Arc<std::sync::Mutex<TtsConfig>>,
 }
+
+/// Voice bots are numbered from here, apart from the bridge's agents.
+const FIRST_BOT: u32 = 1000;
 
 impl Drop for Call {
     fn drop(&mut self) {
@@ -235,7 +289,10 @@ impl Call {
             let (m, t) = (mixer.clone(), transcriber.clone());
             Arc::new(move |from, seq, opus: &[u8]| {
                 m.push(from, seq, opus);
-                t.push_opus(from, opus);
+                // an agent's voice is not transcribed: the agents already have its text
+                if !net::is_agent_voice(from) {
+                    t.push_opus(from, opus);
+                }
             })
         };
         let (session, is_host) = match &join {
@@ -254,6 +311,7 @@ impl Call {
             Arc::new(move |pcm: &[i16]| t.push_pcm(transcribe::SELF, pcm))
         };
         let audio = Some(Audio::start(mixer.clone(), session.out.clone(), mic_on.clone(), Some(tap)));
+        let (bot_tx, bot_events) = std_mpsc::channel();
         Ok(Call {
             session,
             is_host,
@@ -293,6 +351,14 @@ impl Call {
             stt_problem: None,
             hears: false,
             transcript: Vec::new(),
+            recent: Default::default(),
+            rt: rt.clone(),
+            voices: Default::default(),
+            bots: Vec::new(),
+            bot_tx,
+            bot_events,
+            bot_problems: Default::default(),
+            tts: Default::default(),
         })
     }
 
@@ -322,6 +388,84 @@ impl Call {
         self.agents.get(&(owner, agent)).map(|a| a.name.clone()).unwrap_or_else(|| "AI agent".into())
     }
 
+    /// Keeps the meeting lately, as context for the voice bots.
+    fn note(&mut self, who: &str, how: &str, text: &str) {
+        self.recent.push_back(format!("[{}] {who}{how}: {text}", clock()));
+        while self.recent.len() > 60 {
+            self.recent.pop_front();
+        }
+    }
+
+    /// An agent on this computer joins: everyone is told, and it gets its voice.
+    fn add_local_agent(&mut self, a: AgentInfo) {
+        let (m, id) = (self.mixer.clone(), a.id);
+        let local: crate::voice::LocalVoice = Arc::new(move |seq, opus: &[u8]| m.push(net::voice_id(ME, id), seq, opus));
+        self.voices.insert(id, Voice::start(&self.rt, id, self.session.out.clone(), local, self.transcriber.speaking.clone()));
+        self.agents.insert((ME, a.id), a.clone());
+        let _ = self.session.out.send(Outgoing::Agent(a));
+    }
+
+    fn remove_local_agent(&mut self, id: u32) {
+        if let Some(a) = self.agents.remove(&(ME, id)) {
+            self.system(format!("{} left", a.name));
+        }
+        if let Some(v) = self.voices.remove(&id) {
+            v.stop();
+        }
+        self.mixer.remove(net::voice_id(ME, id));
+        let _ = self.session.out.send(Outgoing::AgentLeft(id));
+    }
+
+    /// Brings a voice bot into the meeting.
+    fn start_bot(&mut self, ctx: &egui::Context, config: BotConfig) {
+        let id = (FIRST_BOT..).find(|i| !self.bots.iter().any(|b| b.id == *i)).unwrap();
+        let tx = self.bot_tx.clone();
+        let c = ctx.clone();
+        let out: bots::BotOut = Arc::new(move |e| {
+            let _ = tx.send(e);
+            c.request_repaint();
+        });
+        let name = config.name.trim().chars().take(48).collect::<String>();
+        let config = BotConfig { name: if name.is_empty() { config.provider.label().into() } else { name }, ..config };
+        let info = AgentInfo { id, name: config.name.clone(), kind: config.provider.kind().into(), hears: self.hears };
+        self.system(format!("{} ({}), an AI voice bot on this computer, joined{}. Say its name to ask it something", info.name, info.kind, if info.hears { ". It gets a transcript of what everyone says" } else { "" }));
+        self.tell_agents("joined", &format!("{} (AI agent)", info.name), "");
+        self.bots.push(Bot::start(&self.rt, id, config, self.tts.clone(), out));
+        self.add_local_agent(info);
+    }
+
+    fn stop_bot(&mut self, id: u32) {
+        self.bots.retain(|b| b.id != id);
+        self.bot_problems.remove(&id);
+        self.remove_local_agent(id);
+    }
+
+    /// Passes a question to each voice bot that it names. Only people's words count, so bots
+    /// never set each other off.
+    fn ask_bots(&self, who: &str, text: &str, audio: Option<Arc<Vec<i16>>>) {
+        let context: Vec<&str> = self.recent.iter().rev().take(40).rev().map(String::as_str).collect();
+        for b in &self.bots {
+            if bridge::mentions(text, &b.config.name) {
+                b.ask(Ask { who: who.into(), text: text.into(), audio: audio.clone(), context: context.join("\n") });
+            }
+        }
+    }
+
+    /// Speaks an agent's text in its voice.
+    fn speak(&self, agent: u32, text: String) {
+        let (tx, config) = (self.bot_tx.clone(), self.tts.lock().unwrap().clone());
+        self.rt.spawn(async move {
+            let r = match crate::transcribe::http_client() {
+                Ok(client) => crate::voice::speak(&client, &config, &text).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(match r {
+                Ok(pcm) => BotEvent::Audio { bot: agent, pcm },
+                Err(e) => BotEvent::Problem { bot: agent, text: format!("Voice: {e:#}") },
+            });
+        });
+    }
+
     /// Tells this computer's agents something that happened.
     fn tell_agents(&self, kind: &'static str, who: &str, text: &str) {
         if let Some(b) = &self.bridge {
@@ -341,14 +485,10 @@ impl Call {
         if running {
             self.bridge = None;
             self.bridge_problem = None;
-            let mine: Vec<u32> = self.agents.keys().filter(|(o, _)| *o == ME).map(|(_, a)| *a).collect();
+            let mine: Vec<u32> = self.agents.keys().filter(|(o, a)| *o == ME && *a < FIRST_BOT).map(|(_, a)| *a).collect();
             for a in mine {
-                let name = self.agent_name(ME, a);
-                self.agents.remove(&(ME, a));
-                let _ = self.session.out.send(Outgoing::AgentLeft(a));
-                self.system(format!("{name} left: agents on this computer were turned off or got a new token"));
+                self.remove_local_agent(a);
             }
-            self.transcriber.set_on(false);
         }
         if !want {
             return;
@@ -378,8 +518,12 @@ impl Call {
     /// Keeps the transcript and the agents' `hears` in step with the settings.
     fn sync_agents(&mut self, s: &Settings, key: &str) {
         let config = s.stt(key);
-        let hears = self.bridge.is_some() && s.transcript_on && config.ready();
+        let hears = s.transcript_on && config.ready();
         self.transcriber.set_config(config);
+        let tts = s.tts();
+        if *self.tts.lock().unwrap() != tts {
+            *self.tts.lock().unwrap() = tts;
+        }
         let mine = self.agents.keys().any(|(o, _)| *o == ME);
         if self.transcriber.is_on() != (hears && mine) {
             self.transcriber.set_on(hears && mine);
@@ -387,9 +531,12 @@ impl Call {
         if hears != self.hears {
             self.hears = hears;
             if let Some(b) = &self.bridge {
-                for a in b.state.set_hears(hears) {
-                    self.agents.insert((ME, a.id), a.clone());
-                    let _ = self.session.out.send(Outgoing::Agent(a));
+                b.state.set_hears(hears);
+            }
+            for ((o, _), a) in self.agents.iter_mut() {
+                if *o == ME {
+                    a.hears = hears;
+                    let _ = self.session.out.send(Outgoing::Agent(a.clone()));
                 }
             }
             if mine {
@@ -472,6 +619,8 @@ impl Call {
                 NetEvent::Chat { from, text } => {
                     let name = self.name_of(from);
                     self.tell_agents("chat", &name, &text);
+                    self.note(&name, " (chat)", &text);
+                    self.ask_bots(&name, &text, None);
                     self.chat.push(ChatLine { from: Some(from), name, text, at: clock(), bot: false });
                     if !(self.side_open && self.side_tab == 1) {
                         self.unread += 1;
@@ -537,6 +686,7 @@ impl Call {
                 NetEvent::AgentChat { from, agent, text } => {
                     let name = self.agent_name(from, agent);
                     self.tell_agents("agent", &name, &text);
+                    self.note(&name, " (AI)", &text);
                     self.chat.push(ChatLine { from: Some(from), name, text, at: clock(), bot: true });
                     if !(self.side_open && self.side_tab == 1) {
                         self.unread += 1;
@@ -553,9 +703,11 @@ impl Call {
         // what was said, for this computer's agents
         while let Ok(e) = self.stt_events.try_recv() {
             match e {
-                SttEvent::Line { speaker, text, at } => {
+                SttEvent::Line { speaker, text, at, pcm } => {
                     let who = self.name_of(speaker);
                     self.tell_agents("speech", &who, &text);
+                    self.note(&who, "", &text);
+                    self.ask_bots(&who, &text, Some(pcm));
                     self.transcript.push((clock_of(at), who, text));
                     if self.transcript.len() > 2000 {
                         self.transcript.drain(..500);
@@ -570,18 +722,17 @@ impl Call {
         for c in cmds {
             match c {
                 Cmd::Joined(a) => {
+                    let a = AgentInfo { hears: self.hears, ..a };
                     self.system(format!("{} ({}), an AI agent on this computer, joined{}", a.name, a.kind, if a.hears { ". It gets a transcript of what everyone says" } else { "" }));
-                    self.agents.insert((ME, a.id), a.clone());
-                    let _ = self.session.out.send(Outgoing::Agent(a));
+                    self.add_local_agent(a);
                 }
-                Cmd::Left(id) => {
-                    if let Some(a) = self.agents.remove(&(ME, id)) {
-                        self.system(format!("{} left", a.name));
-                    }
-                    let _ = self.session.out.send(Outgoing::AgentLeft(id));
-                }
-                Cmd::Say { agent, text } => {
+                Cmd::Left(id) => self.remove_local_agent(id),
+                Cmd::Say { agent, text, aloud } => {
                     let name = self.agent_name(ME, agent);
+                    self.note(&name, " (AI)", &text);
+                    if aloud {
+                        self.speak(agent, text.clone());
+                    }
                     let _ = self.session.out.send(Outgoing::AgentChat { agent, text: text.clone() });
                     self.chat.push(ChatLine { from: Some(ME), name, text, at: clock(), bot: true });
                     if !(self.side_open && self.side_tab == 1) {
@@ -592,6 +743,32 @@ impl Call {
                     let name = self.agent_name(ME, agent);
                     let _ = self.session.out.send(Outgoing::Notes { agent, text: text.clone() });
                     self.notes = Some((name, clock(), text));
+                }
+            }
+        }
+        // what the voice bots say, and the speech of every agent here
+        while let Ok(e) = self.bot_events.try_recv() {
+            match e {
+                BotEvent::Said { bot, text } => {
+                    let name = self.agent_name(ME, bot);
+                    self.tell_agents("agent", &name, &text);
+                    self.note(&name, " (AI)", &text);
+                    let _ = self.session.out.send(Outgoing::AgentChat { agent: bot, text: text.clone() });
+                    self.chat.push(ChatLine { from: Some(ME), name, text, at: clock(), bot: true });
+                    if !(self.side_open && self.side_tab == 1) {
+                        self.unread += 1;
+                    }
+                }
+                BotEvent::Audio { bot, pcm } => {
+                    if let Some(v) = self.voices.get(&bot) {
+                        v.play(pcm);
+                    }
+                }
+                BotEvent::Working { bot } => {
+                    self.bot_problems.remove(&bot);
+                }
+                BotEvent::Problem { bot, text } => {
+                    self.bot_problems.insert(bot, text);
                 }
             }
         }
@@ -661,6 +838,9 @@ impl Call {
         }
         let _ = self.session.out.send(Outgoing::Chat(text.clone()));
         self.tell_agents("chat", &self.my_name, &text);
+        let me = self.my_name.clone();
+        self.note(&me, " (chat)", &text);
+        self.ask_bots(&me, &text, None);
         self.chat.push(ChatLine { from: self.my_id, name: self.my_name.clone(), text, at: clock(), bot: false });
         self.chat_input.clear();
     }
@@ -751,6 +931,15 @@ impl App {
         theme::apply(&cc.egui_ctx, if settings.dark { Tokens::DARK } else { Tokens::LIGHT });
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
         let shot = Shot::from_env();
+        let mut settings = settings;
+        for b in &mut settings.bots {
+            if b.key.is_empty() {
+                b.key = std::env::var(b.provider.key_env()).unwrap_or_default();
+            }
+        }
+        if settings.tts_key.is_empty() {
+            settings.tts_key = std::env::var("CORAMMEET_TTS_KEY").unwrap_or_default();
+        }
         let stt_key = if settings.stt_remember_key { settings.stt_key.clone() } else { std::env::var("CORAMMEET_STT_KEY").unwrap_or_default() };
         App { rt, shot, settings, call: None, notice: None, screens: Vec::new(), stt_key }
     }
@@ -1494,11 +1683,19 @@ fn agents_panel(ui: &mut egui::Ui, call: &mut Call, s: &mut Settings, key: &mut 
                 w::paint_icon(ui, Icon::Bot, r, t.tools.water);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    if *owner == ME {
+                        ui.set_max_width(ui.available_width() - 84.0);
+                    }
                     ui.label(RichText::new(&a.name).font(medium_font(13.0)));
                     let via = if *owner == ME { "on your computer".to_string() } else { format!("on {}'s computer", call.name_of(*owner)) };
                     ui.label(RichText::new(format!("{} · {via}", a.kind)).size(11.5).color(t.text_dim));
                     if a.hears {
                         ui.label(RichText::new("Gets a transcript of what everyone says").size(11.5).color(t.warn));
+                    }
+                    if *owner == ME {
+                        if let Some(p) = call.bot_problems.get(id) {
+                            ui.label(RichText::new(p).size(11.5).color(t.error));
+                        }
                     }
                 });
                 if *owner == ME {
@@ -1511,8 +1708,68 @@ fn agents_panel(ui: &mut egui::Ui, call: &mut Call, s: &mut Settings, key: &mut 
             });
             ui.add_space(4.0);
         }
-        if let (Some(id), Some(b)) = (remove, &call.bridge) {
-            b.state.remove(id);
+        if let Some(id) = remove {
+            if id >= FIRST_BOT {
+                call.stop_bot(id);
+            } else if let Some(b) = &call.bridge {
+                b.state.remove(id);
+            }
+        }
+
+        ui.add_space(8.0);
+        w::hairline(ui);
+        ui.add_space(10.0);
+        w::section_help(
+            ui,
+            "Voice bots",
+            "ChatGPT, Grok and Claude can join as voice participants, run by this computer with your own API key (the key stays on this computer: the others in the meeting never get it, and each answer is billed to your account). Ask one by saying its name, such as \"ChatGPT, what's the weather in Bangkok?\" (that needs the transcript below), or by typing @ChatGPT in the chat. It answers out loud and in the chat. The ChatGPT and Claude apps themselves cannot join other apps' meetings, so the bots use the same models through their makers' APIs.",
+        );
+        ui.add_space(4.0);
+        let pid = egui::Id::new("bot_provider");
+        let mut sel: usize = ui.data(|d| d.get_temp(pid)).unwrap_or(0);
+        w::segmented(ui, &["ChatGPT", "Grok", "Claude"], &mut sel);
+        ui.data_mut(|d| d.insert_temp(pid, sel));
+        let p = Provider::ALL[sel.min(2)];
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(match p {
+                Provider::ChatGpt => "OpenAI's Realtime API: the voice model behind ChatGPT's voice mode. It hears the spoken question itself.",
+                Provider::Grok => "xAI's Grok Voice Agent API, with Grok's own web search. It hears the spoken question itself.",
+                Provider::Claude => "Anthropic's Messages API, with web search. It reads the transcript and speaks with the agents' voice (below).",
+            })
+            .size(11.5)
+            .color(t.text_dim),
+        );
+        let in_meeting = call.bots.iter().find(|b| b.config.provider == p).map(|b| b.id);
+        let cfg = s.bot_mut(p);
+        let text_field = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, password: bool| -> bool {
+            ui.label(RichText::new(label).size(12.0).color(t.text_dim));
+            ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(password).desired_width(ui.available_width()).margin(Margin::symmetric(8, 5))).changed()
+        };
+        changed |= text_field(ui, "Name (what people say to call it)", &mut cfg.name, p.label(), false);
+        changed |= text_field(ui, "API key", &mut cfg.key, p.key_hint(), true);
+        changed |= text_field(ui, "Model", &mut cfg.model, p.default_model(), false);
+        if p != Provider::Claude {
+            changed |= text_field(ui, "Voice", &mut cfg.voice, p.default_voice(), false);
+        }
+        let cfg = cfg.clone();
+        ui.add_space(6.0);
+        match in_meeting {
+            Some(id) => {
+                if ui.add(w::secondary_button(&format!("Remove {} from the meeting", cfg.name)).min_size(vec2(ui.available_width(), 32.0))).clicked() {
+                    call.stop_bot(id);
+                }
+            }
+            None => {
+                let ok = !cfg.key.trim().is_empty();
+                let label = format!("Add {} to the meeting", if cfg.name.trim().is_empty() { p.label() } else { cfg.name.trim() });
+                if ui.add_enabled(ok, w::primary_button(&label, t.accent).min_size(vec2(ui.available_width(), 32.0))).on_disabled_hover_text(format!("Paste your {}, or set {} before starting CoramMeet", p.key_hint(), p.key_env())).clicked() {
+                    call.start_bot(ui.ctx(), cfg.clone());
+                }
+            }
+        }
+        if ui.checkbox(&mut s.remember_keys, "Remember API keys on this computer").on_hover_text("Saved unencrypted in CoramMeet's settings file, readable only by your user account. Otherwise keys last until CoramMeet closes.").changed() {
+            changed = true;
         }
 
         ui.add_space(8.0);
@@ -1561,9 +1818,9 @@ fn agents_panel(ui: &mut egui::Ui, call: &mut Call, s: &mut Settings, key: &mut 
         w::section_help(
             ui,
             "Transcript for the agents",
-            "Your agents can follow what people say, not only the chat. CoramMeet cuts each person's voice into sentences and sends them to a speech-to-text server that speaks OpenAI's audio API: a server on this computer (such as speaches or LocalAI, so no audio leaves it) or a cloud service (OpenAI, Groq) with its key. Only the text is kept. It runs only while one of your agents is in the meeting, and everyone sees AI listening in the top bar.",
+            "Your agents and voice bots can follow what people say, not only the chat. CoramMeet cuts each person's voice into sentences and sends them to a speech-to-text server that speaks OpenAI's audio API: a server on this computer (such as speaches or LocalAI, so no audio leaves it) or a cloud service (OpenAI, Groq) with its key. Only the text is kept. It runs only while one of your agents is in the meeting, and everyone sees AI listening in the top bar.",
         );
-        if ui.checkbox(&mut s.transcript_on, "Give my agents a transcript of what people say").changed() {
+        if ui.checkbox(&mut s.transcript_on, "Give my agents and bots a transcript of what people say").changed() {
             changed = true;
         }
         ui.add_space(4.0);
@@ -1596,7 +1853,7 @@ fn agents_panel(ui: &mut egui::Ui, call: &mut Call, s: &mut Settings, key: &mut 
             } else if call.transcriber.is_on() {
                 ui.horizontal(|ui| w::status_dot(ui, t.ok, format!("Transcribing · {} lines", call.transcript.len())));
             } else {
-                ui.label(RichText::new("Starts when one of your agents joins.").size(11.5).color(t.text_faint));
+                ui.label(RichText::new("Starts when one of your agents or bots joins.").size(11.5).color(t.text_faint));
             }
         }
         if !call.transcript.is_empty() {
@@ -1605,6 +1862,34 @@ fn agents_panel(ui: &mut egui::Ui, call: &mut Call, s: &mut Settings, key: &mut 
                     ui.label(RichText::new(format!("{at}  {who}: {text}")).size(12.0));
                 }
             });
+        }
+
+        ui.add_space(10.0);
+        w::hairline(ui);
+        ui.add_space(10.0);
+        w::section_help(
+            ui,
+            "Voice for agents",
+            "How your agents' spoken answers sound: Claude's, and any agent that asks to speak aloud. This computer's own voice needs nothing set up and sends nothing anywhere (on Linux it needs espeak-ng). A speech server with OpenAI's audio API sounds more natural: OpenAI with your key, or one on this computer. ChatGPT and Grok use their own voices.",
+        );
+        let mut server = !s.tts_url.is_empty();
+        ui.horizontal(|ui| {
+            if ui.radio_value(&mut server, false, "This computer's voice").changed() {
+                s.tts_url.clear();
+                changed = true;
+            }
+            if ui.radio_value(&mut server, true, "A speech server").changed() {
+                s.tts_url = "https://api.openai.com/v1".into();
+                s.tts_model = "gpt-4o-mini-tts".into();
+                s.tts_voice = "alloy".into();
+                changed = true;
+            }
+        });
+        if server {
+            changed |= field(ui, "Server address", &mut s.tts_url, "https://api.openai.com/v1", false);
+            changed |= field(ui, "Model", &mut s.tts_model, "gpt-4o-mini-tts", false);
+            changed |= field(ui, "Voice", &mut s.tts_voice, "alloy", false);
+            changed |= field(ui, "Key", &mut s.tts_key, "sk-…", true);
         }
 
         ui.add_space(10.0);
@@ -1838,6 +2123,8 @@ impl App {
                         c.chat.push(ChatLine { from: None, name: String::new(), text: "Claude (Claude Code), an AI agent on this computer, joined. It gets a transcript of what everyone says".into(), at: "10:05".into(), bot: false });
                         c.chat.push(ChatLine { from: Some(1), name: "Alice Chen".into(), text: "@Claude what did we decide about section B last week?".into(), at: "10:06".into(), bot: false });
                         c.chat.push(ChatLine { from: Some(ME), name: "Claude".into(), text: "Last week's notes say: widen the access road in section B to 6 m, pending the soil report. Bram owns the report.".into(), at: "10:06".into(), bot: true });
+                        c.chat.push(ChatLine { from: Some(3), name: "Kanya S.".into(), text: "ChatGPT, what's the weather at the site in Chiang Mai tomorrow?".into(), at: "10:08".into(), bot: false });
+                        c.chat.push(ChatLine { from: Some(ME), name: "ChatGPT".into(), text: "Chiang Mai tomorrow: 19 to 31 °C, mostly sunny, 10 % chance of rain. Good for the site visit.".into(), at: "10:08".into(), bot: true });
                         c.notes = Some(("Claude".into(), "10:07".into(), "## Site plan review\n\n**Decisions**\n- Widen the section B access road to 6 m\n\n**Action items**\n- Bram: soil report for section B, by Friday\n- Alice: updated site plan to the team\n\n**Open questions**\n- Drainage along the east boundary".into()));
                         c.transcript = vec![("10:05".into(), "Alice Chen".into(), "Let's start with section B.".into()), ("10:06".into(), "Bram de Vries".into(), "The soil report is due Friday.".into())];
                         c.side_open = true;

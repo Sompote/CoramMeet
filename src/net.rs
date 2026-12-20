@@ -19,6 +19,8 @@
 //!   `corammeet/2` messages. Both are offered and accepted: a peer on `/2` (CoramMeet 0.1) never
 //!   gets an agent message, and sees agents' joins and words as chat lines instead.
 //! - Audio: QUIC datagrams `[1u8][sender u32 LE][seq u16 LE][Opus]`, 20 ms of 48 kHz mono.
+//!   An AI agent's voice (`corammeet/3`): `[2u8][sender u32 LE][agent u32 LE][seq u16 LE][Opus]`,
+//!   played as its own voice (`voice_id`).
 //! - Video: VP9, one unidirectional stream per frame `[sender u32 LE][kind u8][flags u8]
 //!   [seq u32 LE][VP9]`, kind 0 = camera, 1 = shared screen, flags bit 0 = keyframe. A frame
 //!   that cannot be sent at once is dropped, and so are the deltas after it to that receiver
@@ -165,6 +167,8 @@ pub enum Outgoing {
     AgentLeft(u32),
     AgentChat { agent: u32, text: String },
     Notes { agent: u32, text: String },
+    /// 20 ms of an agent's voice.
+    AgentAudio { agent: u32, seq: u16, opus: Bytes },
     /// Host only: publish the meeting through Tailscale Funnel (for firewalled networks).
     ShareViaTailscale,
 }
@@ -210,7 +214,16 @@ pub enum NetEvent {
     Disconnected(String),
 }
 
-/// Gets each Opus packet: sender, packet number, payload.
+/// The voice number of agent `agent` of participant `owner` (high bit set: never a person's).
+pub fn voice_id(owner: u32, agent: u32) -> u32 {
+    0x8000_0000 | ((owner & 0x7FFF) << 16) | (agent & 0xFFFF)
+}
+
+pub fn is_agent_voice(id: u32) -> bool {
+    id & 0x8000_0000 != 0
+}
+
+/// Gets each Opus packet: sender (or an agent's `voice_id`), packet number, payload.
 pub type AudioSink = Arc<dyn Fn(u32, u16, &[u8]) + Send + Sync>;
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -306,6 +319,27 @@ fn audio_datagram(sender: u32, seq: u16, opus: &[u8]) -> Bytes {
     b.put_u16_le(seq);
     b.put_slice(opus);
     b.freeze()
+}
+
+fn agent_audio_datagram(sender: u32, agent: u32, seq: u16, opus: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(11 + opus.len());
+    b.put_u8(2);
+    b.put_u32_le(sender);
+    b.put_u32_le(agent);
+    b.put_u16_le(seq);
+    b.put_slice(opus);
+    b.freeze()
+}
+
+/// `[2u8][sender u32 LE][agent u32 LE][seq u16 LE][Opus]`: sender, agent, seq, Opus.
+fn parse_agent_audio(d: &Bytes) -> Option<(u32, u32, u16, Bytes)> {
+    if d.len() < 12 || d[0] != 2 {
+        return None;
+    }
+    let sender = u32::from_le_bytes(d[1..5].try_into().ok()?);
+    let agent = u32::from_le_bytes(d[5..9].try_into().ok()?);
+    let seq = u16::from_le_bytes(d[9..11].try_into().ok()?);
+    Some((sender, agent, seq, d.slice(11..)))
 }
 
 /// `[1u8][sender u32 LE][seq u16 LE][Opus]`.
@@ -553,6 +587,15 @@ impl Room {
         }
     }
 
+    /// An agent's voice: only to `corammeet/3` peers (CoramMeet 0.1 reads the agent's text).
+    fn fan_agent_audio(&self, except: Option<u32>, d: Bytes) {
+        for (id, p) in self.peers.lock().unwrap().iter() {
+            if Some(*id) != except && p.modern {
+                let _ = p.conn.send_datagram(d.clone());
+            }
+        }
+    }
+
     fn fan_video(&self, except: Option<u32>, kind: VideoKind, payload: Bytes) {
         for (id, p) in self.peers.lock().unwrap().iter() {
             if Some(*id) != except {
@@ -717,6 +760,7 @@ async fn run_host(name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceive
             Outgoing::AgentLeft(agent) => room.agent_msg(HOST_ID, Ctrl::AgentLeft { from: HOST_ID, agent }),
             Outgoing::AgentChat { agent, text } => room.agent_msg(HOST_ID, Ctrl::AgentChat { from: HOST_ID, agent, text }),
             Outgoing::Notes { agent, text } => room.agent_msg(HOST_ID, Ctrl::Notes { from: HOST_ID, agent, text }),
+            Outgoing::AgentAudio { agent, seq, opus } => room.fan_agent_audio(None, agent_audio_datagram(HOST_ID, agent, seq, &opus)),
         }
     }
     // the app dropped the session: end the meeting for everyone
@@ -779,6 +823,9 @@ async fn serve_client(conn: Connection, room: Arc<Room>, ui: Ui) -> Result<()> {
                 if let Some((_, seq, opus)) = parse_audio(&d) {
                     (ui.audio)(id, seq, &opus);
                     room.fan_audio(Some(id), audio_datagram(id, seq, &opus));
+                } else if let Some((_, agent, seq, opus)) = parse_agent_audio(&d) {
+                    (ui.audio)(voice_id(id, agent), seq, &opus);
+                    room.fan_agent_audio(Some(id), agent_audio_datagram(id, agent, seq, &opus));
                 }
             }
         })
@@ -906,6 +953,8 @@ async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: 
             while let Ok(d) = conn.read_datagram().await {
                 if let Some((from, seq, opus)) = parse_audio(&d) {
                     (ui.audio)(from, seq, &opus);
+                } else if let Some((from, agent, seq, opus)) = parse_agent_audio(&d) {
+                    (ui.audio)(voice_id(from, agent), seq, &opus);
                 }
             }
         });
@@ -986,6 +1035,11 @@ async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: 
                 Some(Outgoing::AgentLeft(agent)) => agent_ctrl(Ctrl::AgentLeft { from: 0, agent }),
                 Some(Outgoing::AgentChat { agent, text }) => agent_ctrl(Ctrl::AgentChat { from: 0, agent, text }),
                 Some(Outgoing::Notes { agent, text }) => agent_ctrl(Ctrl::Notes { from: 0, agent, text }),
+                Some(Outgoing::AgentAudio { agent, seq, opus }) => {
+                    if !legacy {
+                        let _ = conn.send_datagram(agent_audio_datagram(0, agent, seq, &opus));
+                    }
+                }
                 Some(Outgoing::ShareViaTailscale) => {}
                 None => {
                     conn.close(0u32.into(), b"left");

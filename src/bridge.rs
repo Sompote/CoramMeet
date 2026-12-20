@@ -41,7 +41,8 @@ const MCP_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024
 pub enum Cmd {
     Joined(AgentInfo),
     Left(u32),
-    Say { agent: u32, text: String },
+    /// `aloud`: also speak it in the meeting, in the agent's voice.
+    Say { agent: u32, text: String, aloud: bool },
     Notes { agent: u32, text: String },
 }
 
@@ -312,7 +313,7 @@ impl State {
         Ok(out)
     }
 
-    pub fn say(&self, agent: u32, text: &str) -> Result<()> {
+    pub fn say(&self, agent: u32, text: &str, aloud: bool) -> Result<()> {
         let me = self.touch(agent)?;
         let text = text.trim();
         if text.is_empty() {
@@ -330,7 +331,7 @@ impl State {
             a.last_say = Some(Instant::now());
         }
         self.publish("agent", &me.name, text, Some(agent));
-        self.cmd(Cmd::Say { agent, text: text.to_string() });
+        self.cmd(Cmd::Say { agent, text: text.to_string(), aloud });
         Ok(())
     }
 
@@ -569,7 +570,7 @@ async fn rest(st: &Arc<State>, req: &Request) -> Result<Value> {
         }
         ("GET", "/v1/transcript") => json!({ "transcript": st.transcript(agent()?, num("minutes").unwrap_or(0))? }),
         ("POST", "/v1/say") => {
-            st.say(agent()?, &text("text"))?;
+            st.say(agent()?, &text("text"), body.get("aloud").and_then(Value::as_bool).unwrap_or(false))?;
             json!({ "ok": true })
         }
         ("POST", "/v1/notes") => {
@@ -590,7 +591,7 @@ async fn rest(st: &Arc<State>, req: &Request) -> Result<Value> {
 pub const INSTRUCTIONS: &str = "You are taking part in a live video meeting in CoramMeet, as an AI agent that everyone in the meeting can see. \
 Call join_meeting first, with the name people should call you. Then follow the meeting by calling read_events again and again (it waits for something to happen): \
 'speech' events are a transcript of what people say (when the transcript is on), 'chat' events are the chat, 'agent' events are other AI agents. \
-Speak with say: answer when someone mentions you (mentions_you), and otherwise only when you have something clearly useful, such as a fact someone is missing or a decision that needs recording. Keep messages short, as in a chat. \
+Speak with say: answer when someone mentions you (mentions_you), with aloud: true when they asked out loud (a speech event), and otherwise only when you have something clearly useful, such as a fact someone is missing or a decision that needs recording. Keep messages short, as in a chat. \
 If you are the note taker, keep the shared notes current with update_notes (Markdown: summary, decisions, action items with owners, open questions), every few minutes while people talk, and use get_transcript to catch up. \
 Never claim to have done something outside the meeting unless you did it with your own tools. Call leave_meeting when you are done.";
 
@@ -610,8 +611,8 @@ fn tools() -> Value {
         { "name": "get_transcript", "description": "The meeting so far as text, one line per thing said or written, for summaries and notes.",
           "inputSchema": { "type": "object", "properties": {
               "minutes": { "type": "integer", "description": "Only the last this many minutes. Default: everything kept." } } } },
-        { "name": "say", "description": "Post a message in the meeting chat, under your name. Everyone sees it.",
-          "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] } },
+        { "name": "say", "description": "Post a message in the meeting chat, under your name. Everyone sees it. With aloud: true it is also spoken in the meeting in your voice: use that when someone asked you out loud (a speech event).",
+          "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "aloud": { "type": "boolean", "description": "Also speak it in the meeting. Keep spoken answers to one to three sentences." } }, "required": ["text"] } },
         { "name": "update_notes", "description": "Replace the meeting's shared notes (Markdown). Everyone sees them under Agents in CoramMeet.",
           "inputSchema": { "type": "object", "properties": { "markdown": { "type": "string" } }, "required": ["markdown"] } },
         { "name": "leave_meeting", "description": "Leave the meeting.",
@@ -742,7 +743,7 @@ async fn tool(st: &Arc<State>, session: &str, name: &str, args: &Value) -> Resul
         "get_meeting" => Ok(serde_json::to_string(&st.meeting(agent)?)?),
         "get_transcript" => st.transcript(agent, n("minutes").unwrap_or(0)),
         "say" => {
-            st.say(agent, &s("text"))?;
+            st.say(agent, &s("text"), args.get("aloud").and_then(Value::as_bool).unwrap_or(false))?;
             Ok("Posted.".into())
         }
         "update_notes" => {
@@ -918,7 +919,7 @@ mod tests {
 
         let (code, _, _) = http(port, "POST", "/v1/say", Some("secret"), &[], &format!(r#"{{"agent":{id},"text":"About 40k."}}"#));
         assert_eq!(code, 200);
-        assert_eq!(b.cmds.recv_timeout(Duration::from_secs(2)).unwrap(), Cmd::Say { agent: id as u32, text: "About 40k.".into() });
+        assert_eq!(b.cmds.recv_timeout(Duration::from_secs(2)).unwrap(), Cmd::Say { agent: id as u32, text: "About 40k.".into(), aloud: false });
         let (_, _, t) = http(port, "GET", &format!("/v1/transcript?agent={id}"), Some("secret"), &[], "");
         assert!(t.contains("Alice: Llama, what's the budget?") && t.contains("Llama (AI, chat): About 40k."), "{t}");
     }

@@ -52,7 +52,8 @@ impl SttConfig {
 #[derive(Debug)]
 pub enum SttEvent {
     /// Someone said `text`, starting at `at`.
-    Line { speaker: u32, text: String, at: SystemTime },
+    /// `pcm` is the utterance (16 kHz mono), for a voice bot that is asked by name.
+    Line { speaker: u32, text: String, at: SystemTime, pcm: Arc<Vec<i16>> },
     /// The server answered: any earlier problem is over.
     Working,
     Problem(String),
@@ -78,13 +79,16 @@ pub struct Transcriber {
     config: Mutex<SttConfig>,
     jobs: mpsc::UnboundedSender<Job>,
     pending: AtomicUsize,
+    /// How many of this computer's agents are speaking: the microphone is not transcribed
+    /// meanwhile, so an agent's voice from the loudspeaker is not taken for the user's.
+    pub speaking: Arc<AtomicUsize>,
 }
 
 impl Transcriber {
     /// Starts the worker that talks to the server on `rt`. `out` gets the lines.
     pub fn start(rt: &tokio::runtime::Handle, out: impl Fn(SttEvent) + Send + Sync + 'static) -> Arc<Transcriber> {
         let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
-        let t = Arc::new(Transcriber { on: AtomicBool::new(false), speakers: Default::default(), config: Default::default(), jobs: tx, pending: AtomicUsize::new(0) });
+        let t = Arc::new(Transcriber { on: AtomicBool::new(false), speakers: Default::default(), config: Default::default(), jobs: tx, pending: AtomicUsize::new(0), speaking: Default::default() });
         let weak: Weak<Transcriber> = Arc::downgrade(&t);
         let out = Arc::new(out);
         rt.spawn(async move {
@@ -106,7 +110,7 @@ impl Transcriber {
                                 Ok(text) => {
                                     out(SttEvent::Working);
                                     if let Some(text) = clean(&text, job.pcm.len()) {
-                                        out(SttEvent::Line { speaker: job.speaker, text, at: job.at });
+                                        out(SttEvent::Line { speaker: job.speaker, text, at: job.at, pcm: Arc::new(job.pcm) });
                                     }
                                 }
                                 Err(e) => out(SttEvent::Problem(format!("Speech to text: {e:#}"))),
@@ -158,7 +162,7 @@ impl Transcriber {
 
     /// 48 kHz mono samples of participant `id` (this computer's microphone: `SELF`).
     pub fn push_pcm(&self, id: u32, pcm: &[i16]) {
-        if !self.is_on() {
+        if !self.is_on() || (id == SELF && self.speaking.load(Ordering::Relaxed) > 0) {
             return;
         }
         let mut sp = self.speakers.lock().unwrap();

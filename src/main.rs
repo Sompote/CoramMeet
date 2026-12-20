@@ -5,6 +5,7 @@
 //! guests connect to it directly over encrypted QUIC. No account, no third-party server.
 
 mod app;
+mod bots;
 mod bridge;
 mod funnel;
 mod media;
@@ -12,6 +13,7 @@ mod net;
 #[allow(dead_code)]
 mod theme;
 mod transcribe;
+mod voice;
 #[allow(dead_code)]
 mod video;
 mod widgets;
