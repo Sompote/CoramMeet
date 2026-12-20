@@ -1,11 +1,17 @@
 name: Release
 
-# Push a tag such as v0.1.1 to build macOS, Windows and Linux packages and publish them
-# as a GitHub release. Run it by hand (Actions > Release > Run workflow) to only build them.
+# Publishing a release on GitHub (or pushing a tag such as v0.1.1) builds the macOS, Windows and
+# Linux packages and attaches them to that release; a pushed tag gets a new release.
+# Run it by hand (Actions > Release > Run workflow) to only build them.
 on:
+  release:
+    types: [published]
   push:
     tags: ["v*"]
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
 
 permissions:
   contents: read
