@@ -1,0 +1,69 @@
+<p align="center"><img src="docs/icon.png" width="128" alt="CoramMeet icon"></p>
+
+# CoramMeet
+
+CoramMeet is a Zoom-style video meeting app written in Rust, with video, voice, screen sharing and chat, and no meeting server. The host's app is the meeting room, and guests connect to it over encrypted QUIC from anywhere. Routers are crossed with built-in NAT traversal; public relays only introduce the computers, or carry ciphertext when no direct path exists. The UI uses the Tellus design language: the same theme tokens (`src/theme.rs` is Tellus3D's), Inter / JetBrains Mono / Noto Sans Thai, Lucide icons, the segmented control, the floating toolbar and the status bar.
+
+![Screen sharing: the shared screen fills the stage, the cameras move to a strip, chat on the right](docs/screenshots/share.png)
+
+| Start page | People: who is connected directly or through the relay |
+|---|---|
+| ![Start page: host or join a meeting](docs/screenshots/home.png) | ![Gallery view with the People panel](docs/screenshots/people.png) |
+
+<details><summary>Light theme</summary>
+
+![Screen sharing in the light theme](docs/screenshots/share-light.png)
+
+</details>
+
+The pictures come from the app's own screenshot mode, with made-up participants added to a real hosted meeting: `CORAMMEET_SHOT=out.png CORAMMEET_SCENE=home|call|people|share [CORAMMEET_LIGHT=1] ./target/release/corammeet`.
+
+## Run
+
+```
+cargo run --release
+```
+
+1. **Host:** type your name and click **Start meeting**. Copy the invite code from the top bar: a 64-character key such as `ae58ff88…02b6`.
+2. **Guests:** paste the code and click **Join**. They can be on the same Wi-Fi or anywhere on the internet, and nobody installs Tailscale, forwards a port or makes an account.
+3. **In the meeting:** Mute, Stop video, **Share screen** (pick a screen if there is more than one), People (which also shows whether each link is *Direct* or *Relayed*, and its latency), Chat, and Leave or End meeting.
+
+On macOS the first run asks for camera and microphone access. Screen sharing needs **Screen Recording** permission (System Settings › Privacy & Security), followed by a restart of the app.
+
+## How it works
+
+| piece | choice |
+|---|---|
+| Topology | A star: guests connect to the host, and the host forwards each person's media to the others (what a Zoom server does, run on the host's computer) |
+| Connectivity | [iroh](https://iroh.computer), Tailscale-style NAT traversal built into the app. The code is the host's public key. iroh looks up the host's addresses, punches through both routers and connects directly (most networks); otherwise it relays through n0's public relay servers, end-to-end encrypted, so a relay only carries ciphertext |
+| Voice | Opus (`ropus`, 48 kHz mono, 20 ms, 32 kbit/s, in-band FEC) over QUIC datagrams, one WebRTC NetEq per participant (`neteq`: adaptive jitter buffer, loss concealment, time stretching) |
+| Video | VP9 (`videocall-codecs`, pure Rust). Camera 640×360 at 15 fps and about 400 kbit/s; screen up to 1920 px at 5 fps with a finer quantiser for text, sent only when the screen changes |
+| Video robustness | Per-stream sequence numbers and key/delta flags. A receiver reorders, decodes only from a keyframe, and asks for one after a gap. The host rate-limits requests to 2/s per stream, and after a send drop it holds back deltas to that receiver until the next keyframe |
+| UI | egui / eframe 0.31 in the Tellus theme |
+
+The media pipeline (Opus and NetEq, VP9, keyframe discipline) is adopted from [videocall-rs](https://github.com/security-union/videocall-rs) (MIT/Apache-2.0; `neteq` and `videocall-codecs` also BSD-3 for their WebRTC/libvpx-derived parts). Everything builds as pure Rust, with no C codec libraries.
+
+Files: `src/net.rs` (protocol, host relay, client, routes), `src/video.rs` (VP9, colour conversion, decoder threads), `src/media.rs` (camera, screen, Opus capture, NetEq mixer), `src/app.rs` (screens), `src/widgets.rs` and `src/theme.rs` (Tellus design language).
+
+## Limits
+
+- **TLS-inspecting firewalls.** On networks that inspect TLS (many campus and company networks, for example with Fortinet firewalls) the relay's certificate is re-signed, and CoramMeet refuses it. The code then carries the host's own addresses ("Same network only"). The fix is network-side: IT exempts `*.iroh.link` from inspection, or installs its inspection CA on the computer (CoramMeet uses the OS trust store). CoramMeet does not bypass the check.
+- **Host upload.** The host's upload carries every stream to every guest, about 0.4 Mbit/s per camera per receiver, so a meeting of about 8 people is practical.
+- **Relays.** The relays are n0's free public servers. One self-hosted relay (`iroh-relay`) can replace them.
+- **Not yet adopted.** Rate control (`videocall-rate-control`, viewer-driven bitrate and resolution tiers) and echo cancellation (use headphones).
+- **Leaving.** The host leaving ends the meeting.
+
+## Tests and screenshots
+
+```
+cargo test --release                                   # 6 tests, offline
+cargo test --release over_internet -- --ignored        # through n0 lookup/relays
+CORAMMEET_SHOT=out.png CORAMMEET_SCENE=home|call|people|share [CORAMMEET_LIGHT=1] ./target/release/corammeet
+```
+
+The tests cover:
+- **Relay:** a host and two guests (roster, screen-share relay, camera, audio, chat, keyframe requests in both directions, leave and end).
+- **Audio:** Opus through NetEq with 10 % loss and reordering (27.8 kbit/s; a 440 Hz tone comes out at 439 Hz).
+- **Video:** VP9 recovery from a lost frame, at about 7 ms per frame to encode 640×360 on an Intel Mac.
+- **Colour:** conversion round trip.
+- **Codes:** invite-code parsing.

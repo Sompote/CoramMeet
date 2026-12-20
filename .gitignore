@@ -1,0 +1,4 @@
+target/
+dist/
+brand/log_*.txt
+.DS_Store
