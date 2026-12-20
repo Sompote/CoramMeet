@@ -24,7 +24,7 @@ Get the latest build from [Releases](https://github.com/Sompote/CoramMeet/releas
 
 - **macOS 11 or later, Intel and Apple Silicon:** `CoramMeet-<version>-macos-universal.zip`. Right-click CoramMeet.app and choose **Open** the first time, because the app is not signed by Apple.
 - **Windows 10/11, 64-bit:** `CoramMeet-<version>-windows-x64.zip`. If SmartScreen warns, choose **More info**, then **Run anyway**.
-- **Linux, 64-bit (x86_64):** `CoramMeet-<version>-linux-x64.tar.gz`. Unpack it and run `./CoramMeet`. It needs an X11 or Wayland desktop with the ALSA, GBM and XCB libraries (on Debian/Ubuntu: `libasound2 libgbm1 libxcb1`).
+- **Linux, 64-bit (x86_64):** `CoramMeet-<version>-linux-x64.tar.gz`. Unpack it and run `./CoramMeet`. It needs an X11 or Wayland desktop with the ALSA, GBM and XCB libraries (on Debian/Ubuntu: `libasound2 libgbm1 libxcb1`), and glibc 2.39 or newer, as in Ubuntu 24.04, Debian 13 or Fedora 40.
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag is pushed. Build them yourself with `tools/package_macos.sh` (universal, needs the `x86_64-apple-darwin` and `aarch64-apple-darwin` targets), `tools/package_windows.sh` (needs the `x86_64-pc-windows-gnu` target and MinGW-w64) and `tools/package_linux.sh` (the script lists the Debian/Ubuntu packages it needs).
 

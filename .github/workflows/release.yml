@@ -54,8 +54,8 @@ jobs:
           if-no-files-found: error
 
   linux:
-    # Ubuntu 22.04 keeps the glibc requirement low enough for most current distributions.
-    runs-on: ubuntu-22.04
+    # Ubuntu 24.04: screen capture (xcap) needs newer PipeWire headers than 22.04 has.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: |

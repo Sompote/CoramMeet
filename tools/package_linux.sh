@@ -28,7 +28,8 @@ cat > "$D/README.txt" <<TXT
 CoramMeet $V for Linux (64-bit)
 
 Run ./CoramMeet. It needs an X11 or Wayland desktop and the ALSA, GBM and XCB libraries,
-which most desktop distributions already have (on Debian/Ubuntu: libasound2 libgbm1 libxcb1).
+which most desktop distributions already have (on Debian/Ubuntu: libasound2 libgbm1 libxcb1),
+and glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
 
 To add it to your app menu, copy CoramMeet to ~/.local/bin, corammeet.png to
 ~/.local/share/icons and corammeet.desktop to ~/.local/share/applications.
