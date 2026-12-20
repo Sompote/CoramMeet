@@ -18,7 +18,16 @@ CoramMeet is a Zoom-style video meeting app written in Rust, with video, voice, 
 
 The pictures come from the app's own screenshot mode, with made-up participants added to a real hosted meeting: `CORAMMEET_SHOT=out.png CORAMMEET_SCENE=home|call|people|share [CORAMMEET_LIGHT=1] ./target/release/corammeet`.
 
-## Run
+## Download
+
+Get the latest build from [Releases](https://github.com/Sompote/CoramMeet/releases/latest):
+
+- **macOS 11 or later, Intel and Apple Silicon:** `CoramMeet-<version>-macos-universal.zip`. Right-click CoramMeet.app and choose **Open** the first time, because the app is not signed by Apple.
+- **Windows 10/11, 64-bit:** `CoramMeet-<version>-windows-x64.zip`. If SmartScreen warns, choose **More info**, then **Run anyway**.
+
+Build them yourself with `tools/package_macos.sh` (universal, needs the `x86_64-apple-darwin` and `aarch64-apple-darwin` targets) and `tools/package_windows.sh` (needs the `x86_64-pc-windows-gnu` target and MinGW-w64).
+
+## Run from source
 
 ```
 cargo run --release

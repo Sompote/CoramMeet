@@ -1,3 +1,6 @@
+// no console window behind the app on Windows
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! CoramMeet: video meetings straight between computers. The host's app is the meeting room;
 //! guests connect to it directly over encrypted QUIC. No account, no third-party server.
 

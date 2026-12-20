@@ -1,12 +1,15 @@
 #!/bin/bash
-# Builds dist/CoramMeet.app (release binary, icon, Info.plist) and dist/CoramMeet-macos.zip.
+# Builds a universal (Intel + Apple Silicon) dist/CoramMeet.app and dist/CoramMeet-<version>-macos-universal.zip.
+#   tools/package_macos.sh            (needs the targets x86_64-apple-darwin and aarch64-apple-darwin)
 set -e
 cd "$(dirname "$0")/.."
-cargo build --release
 V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+for T in x86_64-apple-darwin aarch64-apple-darwin; do
+  MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --target $T
+done
 A=dist/CoramMeet.app
 rm -rf "$A" && mkdir -p "$A/Contents/MacOS" "$A/Contents/Resources"
-cp target/release/corammeet "$A/Contents/MacOS/CoramMeet"
+lipo -create target/x86_64-apple-darwin/release/corammeet target/aarch64-apple-darwin/release/corammeet -output "$A/Contents/MacOS/CoramMeet"
 cp brand/CoramMeet.icns "$A/Contents/Resources/CoramMeet.icns"
 cat > "$A/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -27,5 +30,7 @@ cat > "$A/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 codesign --force --deep -s - "$A"
-(cd dist && rm -f CoramMeet-macos.zip && ditto -c -k --keepParent CoramMeet.app CoramMeet-macos.zip)
-echo "built $A and dist/CoramMeet-macos.zip ($(uname -m))"
+Z=dist/CoramMeet-$V-macos-universal.zip
+(cd dist && rm -f "$(basename "$Z")" && ditto -c -k --keepParent CoramMeet.app "$(basename "$Z")")
+lipo -info "$A/Contents/MacOS/CoramMeet"
+echo "$Z"
