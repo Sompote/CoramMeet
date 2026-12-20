@@ -120,6 +120,8 @@ struct Call {
     copied_at: Option<Instant>,
     /// The host's addresses, best first, and the one in the invite code.
     invite: Option<(String, bool)>,
+    /// Hosting through Tailscale Funnel, once asked for.
+    funnel: Option<net::FunnelState>,
     routes: std::collections::HashMap<u32, net::Route>,
 }
 
@@ -178,6 +180,7 @@ impl Call {
             started: Instant::now(),
             copied_at: None,
             invite: None,
+            funnel: None,
             routes: Default::default(),
         })
     }
@@ -292,6 +295,7 @@ impl Call {
                     }
                 }
                 NetEvent::Invite { code, online } => self.invite = Some((code, online)),
+                NetEvent::Funnel(state) => self.funnel = Some(state),
                 NetEvent::KeyframeRequest(kind) => match kind {
                     VideoKind::Camera => self.key_cam.store(true, Ordering::Relaxed),
                     VideoKind::Screen => self.key_screen.store(true, Ordering::Relaxed),
@@ -601,13 +605,55 @@ impl App {
                 if let (true, Some((code, online))) = (call.is_host, call.invite.clone()) {
                     let short = if code.len() > 24 { format!("{}…{}", &code[..12], &code[code.len() - 6..]) } else { code.clone() };
                     w::status_cell(ui, &short).on_hover_text(format!("{code}\n\nSend this to the people you want in the meeting."));
-                    if online {
-                        w::chip(ui, "Works anywhere", t.ok);
-                    } else {
-                        ui.horizontal(|ui| {
+                    let mut share_via_tailscale = false;
+                    match (&call.funnel, online) {
+                        (Some(net::FunnelState::Active), _) => {
+                            w::chip(ui, "Works anywhere · via Tailscale", t.ok);
+                            w::help_button(ui, "Via Tailscale Funnel", "This network blocks CoramMeet's public relays, so the meeting runs its own relay on this computer and Tailscale Funnel publishes it on the internet. Guests join with the code as usual and install nothing; only this computer needs Tailscale.\n\nThe meeting stays end-to-end encrypted: Tailscale and the relay carry only ciphertext. Funnel has a bandwidth limit, so with many cameras on the picture may drop in quality; where the networks allow it, guests switch to a direct connection on their own (People shows Direct or Relayed).");
+                        }
+                        (_, true) => w::chip(ui, "Works anywhere", t.ok),
+                        (Some(net::FunnelState::Starting), false) => {
+                            ui.spinner();
+                            ui.label(RichText::new("Opening Tailscale Funnel…").size(12.0).color(t.text_dim));
+                        }
+                        (state, false) => {
                             w::chip(ui, "Same network only", t.warn);
-                            w::help_button(ui, "Same network only", "CoramMeet could not reach its relay servers, so this code carries your computer's own addresses: people on the same network (or who can reach one of them) can join, people elsewhere cannot.\n\nThe usual cause is a firewall that inspects encrypted traffic (common on campus and company networks): it re-signs the relay's certificate, and CoramMeet refuses a certificate it cannot verify. Ask your IT team either to exempt *.iroh.link from TLS inspection or for their inspection certificate to install on this computer. Home and mobile networks work as they are.");
-                        });
+                            w::help_button(ui, "Same network only", "CoramMeet could not reach its relay servers, so this code carries your computer's own addresses: people on the same network can join, people elsewhere cannot.\n\nThe usual cause is a firewall that inspects encrypted traffic (common on campus and company networks). Two ways out:\n• Share through Tailscale: this computer publishes the meeting with Tailscale Funnel; guests install nothing (only you need Tailscale, with Funnel turned on for your tailnet).\n• Ask IT to exempt *.iroh.link from TLS inspection, or for their inspection certificate to install on this computer.");
+                            match state {
+                                Some(net::FunnelState::Failed(crate::funnel::Problem::NeedsEnable(url))) => {
+                                    ui.label(RichText::new("Funnel is off for your tailnet").size(12.0).color(t.warn));
+                                    if ui.add(w::secondary_button("Turn on Funnel").min_size(vec2(0.0, 28.0))).on_hover_text("Opens the Tailscale admin page that allows Funnel (one time)").clicked() {
+                                        open_url(url);
+                                    }
+                                    if ui.add(w::secondary_button("Try again").min_size(vec2(0.0, 28.0))).clicked() {
+                                        share_via_tailscale = true;
+                                    }
+                                }
+                                Some(net::FunnelState::Failed(crate::funnel::Problem::NotInstalled)) => {
+                                    ui.label(RichText::new("Tailscale is not installed").size(12.0).color(t.warn));
+                                    if ui.add(w::secondary_button("Get Tailscale").min_size(vec2(0.0, 28.0))).on_hover_text("Only the host needs it").clicked() {
+                                        open_url("https://tailscale.com/download");
+                                    }
+                                    if ui.add(w::secondary_button("Try again").min_size(vec2(0.0, 28.0))).clicked() {
+                                        share_via_tailscale = true;
+                                    }
+                                }
+                                Some(net::FunnelState::Failed(crate::funnel::Problem::Other(msg))) => {
+                                    ui.label(RichText::new("Tailscale: could not start").size(12.0).color(t.warn)).on_hover_text(msg);
+                                    if ui.add(w::secondary_button("Try again").min_size(vec2(0.0, 28.0))).on_hover_text(msg.clone()).clicked() {
+                                        share_via_tailscale = true;
+                                    }
+                                }
+                                _ => {
+                                    if ui.add(w::secondary_button("Share through Tailscale").min_size(vec2(0.0, 28.0))).on_hover_text("Lets people outside this network join: this computer publishes the meeting with Tailscale Funnel. Guests install nothing.").clicked() {
+                                        share_via_tailscale = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if share_via_tailscale {
+                        let _ = call.session.out.send(Outgoing::ShareViaTailscale);
                     }
                     let copied = call.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                     if w::icon_button(ui, Icon::Copy, "Copy the invite code", copied).clicked() {
@@ -1181,6 +1227,12 @@ impl App {
                     c.routes.insert(1, net::Route::Direct { rtt_ms: 14 });
                     c.routes.insert(2, net::Route::Relayed { rtt_ms: 86 });
                     c.routes.insert(3, net::Route::Direct { rtt_ms: 3 });
+                    if shot.scene == "firewall" {
+                        c.invite = Some(("ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6@192.168.1.20:50001".into(), false));
+                    }
+                    if shot.scene == "funnel" {
+                        c.funnel = Some(net::FunnelState::Active);
+                    }
                     if shot.scene == "people" {
                         c.side_open = true;
                         c.side_tab = 0;
@@ -1226,4 +1278,10 @@ impl App {
         ctx.request_repaint();
         self.shot = Some(shot);
     }
+}
+
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(program).arg(url).spawn();
 }

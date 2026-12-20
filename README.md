@@ -43,11 +43,13 @@ On macOS the first run asks for camera and microphone access. Screen sharing nee
 
 The media pipeline (Opus and NetEq, VP9, keyframe discipline) is adopted from [videocall-rs](https://github.com/security-union/videocall-rs) (MIT/Apache-2.0; `neteq` and `videocall-codecs` also BSD-3 for their WebRTC/libvpx-derived parts). Everything builds as pure Rust, with no C codec libraries.
 
-Files: `src/net.rs` (protocol, host relay, client, routes), `src/video.rs` (VP9, colour conversion, decoder threads), `src/media.rs` (camera, screen, Opus capture, NetEq mixer), `src/app.rs` (screens), `src/widgets.rs` and `src/theme.rs` (Tellus design language).
+Files: `src/net.rs` (protocol, host relay, client, routes), `src/funnel.rs` (own relay + Tailscale Funnel), `src/video.rs` (VP9, colour conversion, decoder threads), `src/media.rs` (camera, screen, Opus capture, NetEq mixer), `src/app.rs` (screens), `src/widgets.rs` and `src/theme.rs` (Tellus design language).
 
 ## Limits
 
-- **TLS-inspecting firewalls.** On networks that inspect TLS (many campus and company networks, for example with Fortinet firewalls) the relay's certificate is re-signed, and CoramMeet refuses it. The code then carries the host's own addresses ("Same network only"). The fix is network-side: IT exempts `*.iroh.link` from inspection, or installs its inspection CA on the computer (CoramMeet uses the OS trust store). CoramMeet does not bypass the check.
+- **TLS-inspecting firewalls.** On networks that inspect TLS (many campus and company networks, for example with Fortinet firewalls) the public relay's certificate is re-signed, and CoramMeet refuses it. The code then says **Same network only**, and the host gets two ways out:
+  - **Share through Tailscale.** One button: the app starts its own iroh relay on `127.0.0.1` and publishes it with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) at `https://<host>.<tailnet>.ts.net:8443`. The new code carries that URL, guests anywhere join as usual and install nothing, and the meeting stays end-to-end encrypted. Only the host needs Tailscale, with Funnel allowed once for the tailnet (the app links to the admin page). Funnel has a bandwidth limit, so large meetings may lose picture quality. CoramMeet only adds and removes its own port 8443 and leaves other `tailscale serve` settings alone.
+  - **Network-side fix.** IT exempts `*.iroh.link` from inspection, or installs its inspection CA on the computer (CoramMeet uses the OS trust store). CoramMeet does not bypass the check.
 - **Host upload.** The host's upload carries every stream to every guest, about 0.4 Mbit/s per camera per receiver, so a meeting of about 8 people is practical.
 - **Relays.** The relays are n0's free public servers. One self-hosted relay (`iroh-relay`) can replace them.
 - **Not yet adopted.** Rate control (`videocall-rate-control`, viewer-driven bitrate and resolution tiers) and echo cancellation (use headphones).
@@ -56,7 +58,7 @@ Files: `src/net.rs` (protocol, host relay, client, routes), `src/video.rs` (VP9,
 ## Tests and screenshots
 
 ```
-cargo test --release                                   # 6 tests, offline
+cargo test --release                                   # 8 tests, offline
 cargo test --release over_internet -- --ignored        # through n0 lookup/relays
 CORAMMEET_SHOT=out.png CORAMMEET_SCENE=home|call|people|share [CORAMMEET_LIGHT=1] ./target/release/corammeet
 ```
@@ -66,4 +68,5 @@ The tests cover:
 - **Audio:** Opus through NetEq with 10 % loss and reordering (27.8 kbit/s; a 440 Hz tone comes out at 439 Hz).
 - **Video:** VP9 recovery from a lost frame, at about 7 ms per frame to encode 640×360 on an Intel Mac.
 - **Colour:** conversion round trip.
-- **Codes:** invite-code parsing.
+- **Codes:** invite-code parsing, including Funnel relay URLs.
+- **Own relay:** a guest that knows only the host's id and relay URL reaches the host through the host's embedded relay.

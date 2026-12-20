@@ -85,6 +85,16 @@ pub enum Outgoing {
     Chat(String),
     Status { mic: bool, cam: bool },
     Share(bool),
+    /// Host only: publish the meeting through Tailscale Funnel (for firewalled networks).
+    ShareViaTailscale,
+}
+
+/// Where hosting through Tailscale Funnel stands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FunnelState {
+    Starting,
+    Active,
+    Failed(crate::funnel::Problem),
 }
 
 /// How a connection is carried right now.
@@ -111,6 +121,7 @@ pub enum NetEvent {
     Route { id: u32, route: Route },
     /// Someone needs a keyframe of this computer's stream of `kind`.
     KeyframeRequest(VideoKind),
+    Funnel(FunnelState),
     Disconnected(String),
 }
 
@@ -366,17 +377,28 @@ pub fn parse_code(code: &str) -> Result<EndpointAddr> {
     let id = EndpointId::from_str(id).map_err(|_| anyhow!("That is not a meeting code: it is the 64 letters and digits shown in the host's top bar."))?;
     let mut ips = Vec::new();
     for a in addrs.split(',').filter(|a| !a.is_empty()) {
-        ips.push(TransportAddr::Ip(a.parse::<SocketAddr>().with_context(|| format!("bad address {a} in the code"))?));
+        if a.starts_with("http://") || a.starts_with("https://") {
+            // the host's own relay, published through Tailscale Funnel
+            ips.push(TransportAddr::Relay(a.parse().map_err(|_| anyhow!("bad relay address {a} in the code"))?));
+        } else {
+            ips.push(TransportAddr::Ip(a.parse::<SocketAddr>().with_context(|| format!("bad address {a} in the code"))?));
+        }
     }
     Ok(EndpointAddr::from_parts(id, ips))
 }
 
 fn code_of(ep: &Endpoint, with_addrs: bool) -> String {
+    code_with(ep, with_addrs, None)
+}
+
+/// The code with the LAN addresses and, through Funnel, the public URL of the host's relay.
+fn code_with(ep: &Endpoint, with_addrs: bool, relay: Option<&iroh::RelayUrl>) -> String {
     let id = ep.id().to_string();
-    if !with_addrs {
+    if !with_addrs && relay.is_none() {
         return id;
     }
-    let addrs: Vec<String> = ep.addr().ip_addrs().filter(|a| !a.ip().is_unspecified()).map(|a| a.to_string()).collect();
+    let mut addrs: Vec<String> = relay.iter().map(|r| r.to_string().trim_end_matches('/').to_string()).collect();
+    addrs.extend(ep.addr().ip_addrs().filter(|a| !a.ip().is_unspecified()).map(|a| a.to_string()));
     if addrs.is_empty() {
         id
     } else {
@@ -514,8 +536,30 @@ async fn run_host(name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceive
         })
     };
 
+    // the Funnel, when the host shares through Tailscale; taken down when the meeting ends
+    let funnel: Arc<tokio::sync::Mutex<Option<crate::funnel::Funnel>>> = Default::default();
     while let Some(o) = out_rx.recv().await {
         match o {
+            Outgoing::ShareViaTailscale => {
+                let (ep, ui, funnel) = (ep.clone(), ui.clone(), funnel.clone());
+                tokio::spawn(async move {
+                    let mut f = funnel.lock().await;
+                    if f.is_some() {
+                        return;
+                    }
+                    ui.emit(NetEvent::Funnel(FunnelState::Starting));
+                    match crate::funnel::start(&ep).await {
+                        Ok(started) => {
+                            let code = code_with(&ep, true, Some(&started.public));
+                            eprintln!("CoramMeet: hosting through Tailscale Funnel, invite code {code}");
+                            *f = Some(started);
+                            ui.emit(NetEvent::Funnel(FunnelState::Active));
+                            ui.emit(NetEvent::Invite { code, online: true });
+                        }
+                        Err(p) => ui.emit(NetEvent::Funnel(FunnelState::Failed(p))),
+                    }
+                });
+            }
             Outgoing::Video { kind, seq, key, data } => room.fan_video(None, kind, video_payload(HOST_ID, kind, key, seq, &data)),
             Outgoing::Audio { seq, opus } => room.fan_audio(None, audio_datagram(HOST_ID, seq, &opus)),
             Outgoing::Chat(text) => room.fan_ctrl(None, &Ctrl::Chat { from: HOST_ID, text }),
@@ -539,6 +583,8 @@ async fn run_host(name: String, reach: Reach, mut out_rx: mpsc::UnboundedReceive
         p.conn.close(0u32.into(), b"The host ended the meeting");
     }
     ep.close().await;
+    // turns the Funnel port off again
+    drop(funnel.lock().await.take());
     Ok(())
 }
 
@@ -725,6 +771,7 @@ async fn run_client(addr: EndpointAddr, name: String, reach: Reach, mut out_rx: 
                 Some(Outgoing::Chat(text)) => { let _ = ctrl_tx.send(Ctrl::Chat { from: 0, text }); }
                 Some(Outgoing::Status { mic, cam }) => { let _ = ctrl_tx.send(Ctrl::Status { from: 0, mic, cam }); }
                 Some(Outgoing::Share(on)) => { let _ = ctrl_tx.send(Ctrl::Share { from: 0, on }); }
+                Some(Outgoing::ShareViaTailscale) => {}
                 None => {
                     conn.close(0u32.into(), b"left");
                     ep.close().await;
@@ -851,6 +898,9 @@ mod tests {
         assert!(parse_code(id).is_ok());
         assert_eq!(parse_code(&format!("{id}@192.168.1.5:5000,10.0.0.2:5000")).unwrap().ip_addrs().count(), 2);
         assert!(parse_code("192.168.1.5:47800#3fa2").is_err());
+        let a = parse_code(&format!("{id}@https://host.tail1234.ts.net:8443,192.168.1.5:5000")).unwrap();
+        assert_eq!(a.relay_urls().count(), 1);
+        assert_eq!(a.ip_addrs().count(), 1);
     }
 }
 

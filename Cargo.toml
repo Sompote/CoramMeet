@@ -12,6 +12,7 @@ eframe = "0.31"
 egui_extras = { version = "0.31", features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 iroh = { version = "1.7", features = ["platform-verifier"] }
+iroh-relay = { version = "1.7", features = ["server"] }
 neteq = { version = "1.0.4", default-features = false, features = ["ropus"] }
 nokhwa = { version = "0.10", features = ["input-native"] }
 ropus = "0.12"

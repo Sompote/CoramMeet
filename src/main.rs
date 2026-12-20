@@ -2,6 +2,7 @@
 //! guests connect to it directly over encrypted QUIC. No account, no third-party server.
 
 mod app;
+mod funnel;
 mod media;
 mod net;
 #[allow(dead_code)]
