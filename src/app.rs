@@ -3,14 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{mpsc as std_mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions};
 use serde::{Deserialize, Serialize};
 
+use crate::bridge::{self, Bridge, Cmd};
 use crate::media::{self, Audio, Mixer, Preview, Shared};
-use crate::net::{self, NetEvent, Outgoing, PeerInfo, Session, VideoKind};
+use crate::net::{self, AgentInfo, NetEvent, Outgoing, PeerInfo, Session, VideoKind};
+use crate::transcribe::{self, SttConfig, SttEvent, Transcriber};
 use crate::theme::{self, medium_font, Tokens};
 use crate::widgets::{self as w, Icon};
 
@@ -25,6 +27,37 @@ struct Settings {
     #[allow(dead_code)]
     port: u16,
     last_code: String,
+    /// The agent bridge: on, its port and token (a password for this computer's agents).
+    #[serde(default)]
+    agents_on: bool,
+    #[serde(default = "default_agent_port")]
+    agent_port: u16,
+    #[serde(default)]
+    agent_token: String,
+    /// Give the agents a transcript, and the speech-to-text server for it.
+    #[serde(default)]
+    transcript_on: bool,
+    #[serde(default)]
+    stt_url: String,
+    #[serde(default)]
+    stt_model: String,
+    #[serde(default)]
+    stt_language: String,
+    /// Kept only when the user ticks "Remember the key".
+    #[serde(default)]
+    stt_key: String,
+    #[serde(default)]
+    stt_remember_key: bool,
+}
+
+fn default_agent_port() -> u16 {
+    bridge::DEFAULT_PORT
+}
+
+impl Settings {
+    fn stt(&self, key: &str) -> SttConfig {
+        SttConfig { url: self.stt_url.clone(), model: self.stt_model.clone(), key: key.to_string(), language: self.stt_language.clone() }
+    }
 }
 
 impl Default for Settings {
@@ -33,7 +66,21 @@ impl Default for Settings {
             let mut c = u.chars();
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
         });
-        Settings { name: name.unwrap_or_default(), dark: true, port: 0, last_code: String::new() }
+        Settings {
+            name: name.unwrap_or_default(),
+            dark: true,
+            port: 0,
+            last_code: String::new(),
+            agents_on: false,
+            agent_port: bridge::DEFAULT_PORT,
+            agent_token: String::new(),
+            transcript_on: false,
+            stt_url: String::new(),
+            stt_model: String::new(),
+            stt_language: String::new(),
+            stt_key: String::new(),
+            stt_remember_key: false,
+        }
     }
 }
 
@@ -58,8 +105,24 @@ fn load_settings() -> Settings {
 fn save_settings(s: &Settings) {
     if let Some(p) = settings_path() {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, serde_json::to_vec_pretty(s).unwrap_or_default());
+        let mut s = s.clone();
+        if !s.stt_remember_key {
+            s.stt_key.clear();
+        }
+        let _ = std::fs::write(&p, serde_json::to_vec_pretty(&s).unwrap_or_default());
+        // the file holds the bridge's token: for this user only
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
     }
+}
+
+/// The bridge's port and token, for `CoramMeet --mcp`.
+pub fn bridge_settings() -> Option<(u16, String)> {
+    let s = load_settings();
+    (!s.agent_token.is_empty()).then_some((s.agent_port, s.agent_token))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -76,7 +139,12 @@ struct ChatLine {
     name: String,
     text: String,
     at: String,
+    /// Written by an AI agent (`from` is the person whose computer runs it).
+    bot: bool,
 }
+
+/// The owner number of the agents on this computer.
+const ME: u32 = u32::MAX;
 
 struct LocalShare {
     stop: Arc<AtomicBool>,
@@ -123,6 +191,23 @@ struct Call {
     /// Hosting through Tailscale Funnel, once asked for.
     funnel: Option<net::FunnelState>,
     routes: std::collections::HashMap<u32, net::Route>,
+    /// Everyone's AI agents, by owner (`ME` for this computer's) and number.
+    agents: BTreeMap<(u32, u32), AgentInfo>,
+    /// The shared notes: who wrote them, when, the Markdown.
+    notes: Option<(String, String, String)>,
+    /// The host runs CoramMeet 0.1 (agents reach the others as chat lines).
+    legacy_host: bool,
+    /// This computer's agents: the bridge, why it could not start, and their transcript.
+    bridge: Option<Bridge>,
+    bridge_problem: Option<String>,
+    bridge_token: String,
+    transcriber: Arc<Transcriber>,
+    stt_events: std_mpsc::Receiver<SttEvent>,
+    stt_problem: Option<String>,
+    /// What the agents on this computer were last told about getting a transcript.
+    hears: bool,
+    /// The transcript so far: when, who, what.
+    transcript: Vec<(String, String, String)>,
 }
 
 impl Drop for Call {
@@ -134,13 +219,24 @@ impl Drop for Call {
 impl Call {
     fn new(ctx: &egui::Context, rt: &tokio::runtime::Handle, name: String, join: Option<String>) -> anyhow::Result<Call> {
         let mixer = Arc::new(Mixer::default());
-        let sink: net::AudioSink = {
-            let m = mixer.clone();
-            Arc::new(move |from, seq, opus: &[u8]| m.push(from, seq, opus))
-        };
         let notify: net::Notify = {
             let c = ctx.clone();
             Arc::new(move || c.request_repaint())
+        };
+        let (stt_tx, stt_events) = std_mpsc::channel();
+        let transcriber = {
+            let n = notify.clone();
+            Transcriber::start(rt, move |e| {
+                let _ = stt_tx.send(e);
+                n();
+            })
+        };
+        let sink: net::AudioSink = {
+            let (m, t) = (mixer.clone(), transcriber.clone());
+            Arc::new(move |from, seq, opus: &[u8]| {
+                m.push(from, seq, opus);
+                t.push_opus(from, opus);
+            })
         };
         let (session, is_host) = match &join {
             Some(code) => (net::join(rt, name.clone(), code, net::Reach::Internet, sink, notify.clone())?, false),
@@ -153,7 +249,11 @@ impl Call {
         let key_cam = Arc::new(AtomicBool::new(false));
         let key_screen = Arc::new(AtomicBool::new(false));
         media::spawn_camera(cam_on.clone(), cam_stop.clone(), key_cam.clone(), session.out.clone(), cam_preview.clone(), notify);
-        let audio = Some(Audio::start(mixer.clone(), session.out.clone(), mic_on.clone()));
+        let tap: media::MicTap = {
+            let t = transcriber.clone();
+            Arc::new(move |pcm: &[i16]| t.push_pcm(transcribe::SELF, pcm))
+        };
+        let audio = Some(Audio::start(mixer.clone(), session.out.clone(), mic_on.clone(), Some(tap)));
         Ok(Call {
             session,
             is_host,
@@ -182,6 +282,17 @@ impl Call {
             invite: None,
             funnel: None,
             routes: Default::default(),
+            agents: BTreeMap::new(),
+            notes: None,
+            legacy_host: false,
+            bridge: None,
+            bridge_problem: None,
+            bridge_token: String::new(),
+            transcriber,
+            stt_events,
+            stt_problem: None,
+            hears: false,
+            transcript: Vec::new(),
         })
     }
 
@@ -197,22 +308,117 @@ impl Call {
     }
 
     fn name_of(&self, id: u32) -> String {
-        if Some(id) == self.my_id {
+        if Some(id) == self.my_id || id == ME || id == transcribe::SELF {
             return self.my_name.clone();
         }
         self.members.get(&id).map(|m| m.info.name.clone()).unwrap_or_else(|| format!("Guest {id}"))
     }
 
     fn system(&mut self, text: String) {
-        self.chat.push(ChatLine { from: None, name: String::new(), text, at: clock() });
+        self.chat.push(ChatLine { from: None, name: String::new(), text, at: clock(), bot: false });
+    }
+
+    fn agent_name(&self, owner: u32, agent: u32) -> String {
+        self.agents.get(&(owner, agent)).map(|a| a.name.clone()).unwrap_or_else(|| "AI agent".into())
+    }
+
+    /// Tells this computer's agents something that happened.
+    fn tell_agents(&self, kind: &'static str, who: &str, text: &str) {
+        if let Some(b) = &self.bridge {
+            b.state.publish(kind, who, text, None);
+        }
+    }
+
+    /// Starts or stops the agent bridge, as the settings say.
+    fn set_bridge(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, s: &mut Settings) {
+        let want = s.agents_on;
+        let running = self.bridge.is_some();
+        // a new token restarts the bridge, so agents with the old one are out
+        let stale = running && self.bridge_token != s.agent_token;
+        if want == running && !stale {
+            return;
+        }
+        if running {
+            self.bridge = None;
+            self.bridge_problem = None;
+            let mine: Vec<u32> = self.agents.keys().filter(|(o, _)| *o == ME).map(|(_, a)| *a).collect();
+            for a in mine {
+                let name = self.agent_name(ME, a);
+                self.agents.remove(&(ME, a));
+                let _ = self.session.out.send(Outgoing::AgentLeft(a));
+                self.system(format!("{name} left: agents on this computer were turned off or got a new token"));
+            }
+            self.transcriber.set_on(false);
+        }
+        if !want {
+            return;
+        }
+        if s.agent_token.is_empty() {
+            s.agent_token = bridge::new_token();
+            save_settings(s);
+        }
+        let notify: Arc<dyn Fn() + Send + Sync> = {
+            let c = ctx.clone();
+            Arc::new(move || c.request_repaint())
+        };
+        match Bridge::start(rt, s.agent_port, s.agent_token.clone(), notify) {
+            Ok(b) => {
+                self.bridge = Some(b);
+                self.bridge_token = s.agent_token.clone();
+                self.bridge_problem = None;
+                self.hears = false;
+            }
+            Err(e) => {
+                self.bridge_problem = Some(format!("{e:#}"));
+                s.agents_on = false;
+            }
+        }
+    }
+
+    /// Keeps the transcript and the agents' `hears` in step with the settings.
+    fn sync_agents(&mut self, s: &Settings, key: &str) {
+        let config = s.stt(key);
+        let hears = self.bridge.is_some() && s.transcript_on && config.ready();
+        self.transcriber.set_config(config);
+        let mine = self.agents.keys().any(|(o, _)| *o == ME);
+        if self.transcriber.is_on() != (hears && mine) {
+            self.transcriber.set_on(hears && mine);
+        }
+        if hears != self.hears {
+            self.hears = hears;
+            if let Some(b) = &self.bridge {
+                for a in b.state.set_hears(hears) {
+                    self.agents.insert((ME, a.id), a.clone());
+                    let _ = self.session.out.send(Outgoing::Agent(a));
+                }
+            }
+            if mine {
+                self.system(if hears { "Your AI agents now get a transcript of what everyone says".into() } else { "Your AI agents no longer get a transcript".into() });
+            }
+        }
+        if let Some(b) = &self.bridge {
+            let people = std::iter::once(format!("{} (you{})", self.my_name, if self.is_host { ", host" } else { "" }))
+                .chain(self.members.values().map(|m| format!("{}{}", m.info.name, if m.info.id == net::HOST_ID { " (host)" } else { "" })))
+                .collect();
+            let agents = self.agents.iter().map(|((o, _), a)| format!("{} ({}), on {}'s computer", a.name, a.kind, if *o == ME { self.my_name.clone() } else { self.name_of(*o) })).collect();
+            b.state.set_meeting(bridge::Meeting {
+                you_run_on: format!("{}'s computer", self.my_name),
+                host: self.is_host,
+                people,
+                agents,
+                transcript_on: hears,
+                notes: self.notes.as_ref().map(|n| n.2.clone()).unwrap_or_default(),
+            });
+        }
     }
 
     /// Applies the network's news. Returns the reason when the meeting is over.
     fn poll(&mut self, ctx: &egui::Context) -> Option<String> {
         while let Ok(e) = self.session.events.try_recv() {
             match e {
-                NetEvent::Connected { my_id, peers } => {
+                NetEvent::Connected { my_id, peers, legacy } => {
                     self.my_id = Some(my_id);
+                    self.legacy_host = legacy;
                     for p in peers {
                         if p.id != my_id {
                             if p.sharing {
@@ -224,13 +430,17 @@ impl Call {
                     self.send_status();
                 }
                 NetEvent::PeerJoined(info) => {
+                    self.tell_agents("joined", &info.name, "");
                     self.system(format!("{} joined", info.name));
                     self.members.insert(info.id, Member { info, cam: None, screen: None });
                 }
                 NetEvent::PeerLeft(id) => {
                     if let Some(m) = self.members.remove(&id) {
+                        self.tell_agents("left", &m.info.name, "");
                         self.system(format!("{} left", m.info.name));
                     }
+                    self.agents.retain(|(o, _), _| *o != id);
+                    self.transcriber.forget(id);
                     self.mixer.remove(id);
                     self.routes.remove(&id);
                     if self.stage == Some(id) {
@@ -261,7 +471,8 @@ impl Call {
                 }
                 NetEvent::Chat { from, text } => {
                     let name = self.name_of(from);
-                    self.chat.push(ChatLine { from: Some(from), name, text, at: clock() });
+                    self.tell_agents("chat", &name, &text);
+                    self.chat.push(ChatLine { from: Some(from), name, text, at: clock(), bot: false });
                     if !(self.side_open && self.side_tab == 1) {
                         self.unread += 1;
                     }
@@ -303,7 +514,85 @@ impl Call {
                 NetEvent::Route { id, route } => {
                     self.routes.insert(id, route);
                 }
+                NetEvent::Agent { from, agent } => {
+                    let owner = self.name_of(from);
+                    let before = self.agents.insert((from, agent.id), agent.clone());
+                    match before {
+                        None => {
+                            self.tell_agents("joined", &format!("{} (AI agent)", agent.name), "");
+                            self.system(format!("{} ({}), an AI agent on {owner}'s computer, joined{}", agent.name, agent.kind, if agent.hears { ". It gets a transcript of what everyone says" } else { "" }));
+                        }
+                        Some(b) if b.hears != agent.hears => {
+                            self.system(if agent.hears { format!("{} now gets a transcript of what everyone says", agent.name) } else { format!("{} no longer gets a transcript", agent.name) });
+                        }
+                        Some(_) => {}
+                    }
+                }
+                NetEvent::AgentLeft { from, agent } => {
+                    if let Some(a) = self.agents.remove(&(from, agent)) {
+                        self.tell_agents("left", &format!("{} (AI agent)", a.name), "");
+                        self.system(format!("{} left", a.name));
+                    }
+                }
+                NetEvent::AgentChat { from, agent, text } => {
+                    let name = self.agent_name(from, agent);
+                    self.tell_agents("agent", &name, &text);
+                    self.chat.push(ChatLine { from: Some(from), name, text, at: clock(), bot: true });
+                    if !(self.side_open && self.side_tab == 1) {
+                        self.unread += 1;
+                    }
+                }
+                NetEvent::Notes { from, agent, text } => {
+                    let name = self.agent_name(from, agent);
+                    self.tell_agents("notes", &name, "updated the shared notes");
+                    self.notes = Some((name, clock(), text));
+                }
                 NetEvent::Disconnected(why) => return Some(why),
+            }
+        }
+        // what was said, for this computer's agents
+        while let Ok(e) = self.stt_events.try_recv() {
+            match e {
+                SttEvent::Line { speaker, text, at } => {
+                    let who = self.name_of(speaker);
+                    self.tell_agents("speech", &who, &text);
+                    self.transcript.push((clock_of(at), who, text));
+                    if self.transcript.len() > 2000 {
+                        self.transcript.drain(..500);
+                    }
+                }
+                SttEvent::Working => self.stt_problem = None,
+                SttEvent::Problem(p) => self.stt_problem = Some(p),
+            }
+        }
+        // what this computer's agents ask for
+        let cmds: Vec<Cmd> = self.bridge.as_ref().map(|b| b.cmds.try_iter().collect()).unwrap_or_default();
+        for c in cmds {
+            match c {
+                Cmd::Joined(a) => {
+                    self.system(format!("{} ({}), an AI agent on this computer, joined{}", a.name, a.kind, if a.hears { ". It gets a transcript of what everyone says" } else { "" }));
+                    self.agents.insert((ME, a.id), a.clone());
+                    let _ = self.session.out.send(Outgoing::Agent(a));
+                }
+                Cmd::Left(id) => {
+                    if let Some(a) = self.agents.remove(&(ME, id)) {
+                        self.system(format!("{} left", a.name));
+                    }
+                    let _ = self.session.out.send(Outgoing::AgentLeft(id));
+                }
+                Cmd::Say { agent, text } => {
+                    let name = self.agent_name(ME, agent);
+                    let _ = self.session.out.send(Outgoing::AgentChat { agent, text: text.clone() });
+                    self.chat.push(ChatLine { from: Some(ME), name, text, at: clock(), bot: true });
+                    if !(self.side_open && self.side_tab == 1) {
+                        self.unread += 1;
+                    }
+                }
+                Cmd::Notes { agent, text } => {
+                    let name = self.agent_name(ME, agent);
+                    let _ = self.session.out.send(Outgoing::Notes { agent, text: text.clone() });
+                    self.notes = Some((name, clock(), text));
+                }
             }
         }
         // local pictures
@@ -371,17 +660,56 @@ impl Call {
             return;
         }
         let _ = self.session.out.send(Outgoing::Chat(text.clone()));
-        self.chat.push(ChatLine { from: self.my_id, name: self.my_name.clone(), text, at: clock() });
+        self.tell_agents("chat", &self.my_name, &text);
+        self.chat.push(ChatLine { from: self.my_id, name: self.my_name.clone(), text, at: clock(), bot: false });
         self.chat_input.clear();
     }
 }
 
 fn clock() -> String {
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // local offset is not in std; show the time since midnight UTC adjusted by TZ_OFFSET_MIN if set
-    let off = std::env::var("TZ_OFFSET_MIN").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or_else(local_offset_min);
-    let m = ((s as i64 / 60 + off).rem_euclid(1440)) as u32;
+    clock_of(SystemTime::now())
+}
+
+/// Local `HH:MM` of a time.
+fn clock_of(t: SystemTime) -> String {
+    let s = local_secs(t);
+    let m = (s / 60).rem_euclid(1440);
     format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+/// Seconds since 1970 in local time. Local offset is not in std: `TZ_OFFSET_MIN` if set, else
+/// the system's.
+fn local_secs(t: SystemTime) -> i64 {
+    let s = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let off = std::env::var("TZ_OFFSET_MIN").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or_else(local_offset_min);
+    s + off * 60
+}
+
+/// Local `HH:MM:SS` now, and of a time (the agents' events).
+pub fn clock_secs() -> String {
+    clock_secs_of(SystemTime::now())
+}
+
+pub fn clock_secs_of(t: SystemTime) -> String {
+    let s = local_secs(t).rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Local `YYYY-MM-DD HH.MM`, for file names.
+fn date_stamp() -> String {
+    let s = local_secs(SystemTime::now());
+    let (days, rest) = (s.div_euclid(86_400), s.rem_euclid(86_400));
+    // civil date from days since 1970 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02} {:02}.{:02}", rest / 3600, rest / 60 % 60)
 }
 
 /// The local UTC offset in minutes, from `date +%z` once.
@@ -411,6 +739,8 @@ pub struct App {
     call: Option<Call>,
     notice: Option<String>,
     screens: Vec<media::Screen>,
+    /// The speech-to-text server's key: in memory, unless the user asked to remember it.
+    stt_key: String,
 }
 
 impl App {
@@ -421,7 +751,8 @@ impl App {
         theme::apply(&cc.egui_ctx, if settings.dark { Tokens::DARK } else { Tokens::LIGHT });
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
         let shot = Shot::from_env();
-        App { rt, shot, settings, call: None, notice: None, screens: Vec::new() }
+        let stt_key = if settings.stt_remember_key { settings.stt_key.clone() } else { std::env::var("CORAMMEET_STT_KEY").unwrap_or_default() };
+        App { rt, shot, settings, call: None, notice: None, screens: Vec::new(), stt_key }
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -575,7 +906,10 @@ impl App {
 
     fn meeting(&mut self, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
+        let rt = self.rt.handle().clone();
         let Some(call) = self.call.as_mut() else { return };
+        call.set_bridge(&rt, ctx, &mut self.settings);
+        call.sync_agents(&self.settings, &self.stt_key);
         if let Some(why) = call.poll(ctx) {
             self.call = None;
             self.notice = Some(if why.is_empty() { "The meeting ended.".into() } else { why });
@@ -598,6 +932,16 @@ impl App {
                 }
                 let e = call.started.elapsed().as_secs();
                 ui.label(RichText::new(format!("{:02}:{:02}", e / 60, e % 60)).font(FontId::monospace(12.0)).color(t.text_dim));
+                if !call.agents.is_empty() {
+                    // everyone sees when an AI agent is in the meeting, and when one hears it
+                    let hears = call.agents.values().any(|a| a.hears);
+                    let list: Vec<String> = call.agents.iter().map(|((o, _), a)| format!("• {} ({}), on {}'s computer{}", a.name, a.kind, call.name_of(*o), if a.hears { ": gets a transcript" } else { "" })).collect();
+                    let tip = format!("{}\n\n{}", if hears { "An AI agent in this meeting gets a transcript of what everyone says." } else { "AI agents in this meeting read the chat." }, list.join("\n"));
+                    if w::chip(ui, if hears { "AI listening" } else { "AI agent" }, if hears { t.warn } else { t.tools.water }).on_hover_text(tip).clicked() {
+                        call.side_open = true;
+                        call.side_tab = 2;
+                    }
+                }
                 if call.is_host {
                     ui.add_space(16.0);
                     ui.label(RichText::new("Invite code").color(t.text_dim));
@@ -611,7 +955,9 @@ impl App {
                             w::chip(ui, "Works anywhere · via Tailscale", t.ok);
                             w::help_button(ui, "Via Tailscale Funnel", "This network blocks CoramMeet's public relays, so the meeting runs its own relay on this computer and Tailscale Funnel publishes it on the internet. Guests join with the code as usual and install nothing; only this computer needs Tailscale.\n\nThe meeting stays end-to-end encrypted: Tailscale and the relay carry only ciphertext. Funnel has a bandwidth limit, so with many cameras on the picture may drop in quality; where the networks allow it, guests switch to a direct connection on their own (People shows Direct or Relayed).");
                         }
-                        (_, true) => w::chip(ui, "Works anywhere", t.ok),
+                        (_, true) => {
+                            w::chip(ui, "Works anywhere", t.ok);
+                        }
                         (Some(net::FunnelState::Starting), false) => {
                             ui.spinner();
                             ui.label(RichText::new("Opening Tailscale Funnel…").size(12.0).color(t.text_dim));
@@ -714,16 +1060,16 @@ impl App {
         // side panel: People | Chat
         if call.side_open {
             egui::SidePanel::right("side").exact_width(352.0).resizable(false).frame(w::panel_frame(ctx, 16)).show(ctx, |ui| {
-                let labels = [format!("People  {}", call.members.len() + 1), if call.unread > 0 { format!("Chat  {}", call.unread) } else { "Chat".into() }];
-                w::segmented(ui, &[labels[0].as_str(), labels[1].as_str()], &mut call.side_tab);
+                let labels = [format!("People  {}", call.members.len() + 1), if call.unread > 0 { format!("Chat  {}", call.unread) } else { "Chat".into() }, if call.agents.is_empty() { "Agents".into() } else { format!("Agents  {}", call.agents.len()) }];
+                w::segmented(ui, &[labels[0].as_str(), labels[1].as_str(), labels[2].as_str()], &mut call.side_tab);
                 if call.side_tab == 1 {
                     call.unread = 0;
                 }
                 ui.add_space(10.0);
-                if call.side_tab == 0 {
-                    people(ui, call, &t);
-                } else {
-                    chat(ui, call, &t);
+                match call.side_tab {
+                    0 => people(ui, call, &t),
+                    1 => chat(ui, call, &t),
+                    _ => agents_panel(ui, call, &mut self.settings, &mut self.stt_key, &t),
                 }
             });
         }
@@ -1019,6 +1365,18 @@ fn people(ui: &mut egui::Ui, call: &Call, t: &Tokens) {
                 w::paint_icon(ui, Icon::Share, Rect::from_center_size(pos2(x, r.center().y), egui::Vec2::splat(16.0)), t.ok);
             }
         }
+        // the AI agents, each under the person whose computer runs it
+        for ((owner, _), a) in &call.agents {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+            let p = ui.painter();
+            p.circle_filled(pos2(r.left() + 20.0, r.center().y), 14.0, t.tools.water.gamma_multiply(0.25));
+            w::paint_icon(ui, Icon::Bot, Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), egui::Vec2::splat(16.0)), t.tools.water);
+            let tr = p.text(pos2(r.left() + 44.0, r.center().y - 8.0), Align2::LEFT_CENTER, &a.name, medium_font(13.0), t.text);
+            p.text(pos2(tr.right() + 8.0, r.center().y - 8.0), Align2::LEFT_CENTER, "AI", FontId::proportional(11.5), t.tools.water);
+            let via = if *owner == ME { "on your computer".to_string() } else { format!("on {}'s computer", call.name_of(*owner)) };
+            let sub = format!("{} · {via}{}", a.kind, if a.hears { " · hears the meeting" } else { "" });
+            p.with_clip_rect(r).text(pos2(r.left() + 44.0, r.center().y + 9.0), Align2::LEFT_CENTER, sub, FontId::proportional(11.5), if a.hears { t.warn } else { t.text_dim });
+        }
     });
 }
 
@@ -1028,9 +1386,9 @@ fn chat(ui: &mut egui::Ui, call: &mut Call, t: &Tokens) {
     egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         if call.chat.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new("Messages go to everyone in the meeting.").color(t.text_faint));
+            ui.label(RichText::new("Messages go to everyone in the meeting. Mention an AI agent by name, such as @Claude, to ask it something.").color(t.text_faint));
         }
-        let mut last: Option<Option<u32>> = None;
+        let mut last: Option<(Option<u32>, bool, &str)> = None;
         for line in &call.chat {
             match line.from {
                 None => {
@@ -1039,19 +1397,29 @@ fn chat(ui: &mut egui::Ui, call: &mut Call, t: &Tokens) {
                     last = None;
                 }
                 Some(from) => {
-                    let mine = Some(from) == call.my_id;
-                    if last != Some(Some(from)) {
+                    let mine = Some(from) == call.my_id && !line.bot;
+                    let key = (Some(from), line.bot, line.name.as_str());
+                    if last != Some(key) {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(if mine { "You".to_string() } else { line.name.clone() }).font(medium_font(12.5)).color(if mine { t.accent_text } else { w::person_colour(from) }));
+                            if line.bot {
+                                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                w::paint_icon(ui, Icon::Bot, r, t.tools.water);
+                                ui.label(RichText::new(&line.name).font(medium_font(12.5)).color(t.tools.water));
+                                let via = if from == ME { "your AI agent".to_string() } else { format!("AI agent · {}", call.name_of(from)) };
+                                ui.label(RichText::new(via).size(11.0).color(t.text_faint));
+                            } else {
+                                ui.label(RichText::new(if mine { "You".to_string() } else { line.name.clone() }).font(medium_font(12.5)).color(if mine { t.accent_text } else { w::person_colour(from) }));
+                            }
                             ui.label(RichText::new(&line.at).font(FontId::monospace(11.0)).color(t.text_faint));
                         });
                     }
-                    egui::Frame::NONE.fill(if mine { t.accent_soft } else { t.card }).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                    let fill = if mine { t.accent_soft } else if line.bot { t.tools.water.gamma_multiply(if t.dark { 0.14 } else { 0.1 }) } else { t.card };
+                    egui::Frame::NONE.fill(fill).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                         ui.set_max_width(ui.available_width() - 20.0);
                         ui.add(egui::Label::new(RichText::new(&line.text)).wrap());
                     });
-                    last = Some(Some(from));
+                    last = Some(key);
                 }
             }
         }
@@ -1067,6 +1435,225 @@ fn chat(ui: &mut egui::Ui, call: &mut Call, t: &Tokens) {
             r.request_focus();
         }
     });
+}
+
+/// Speech-to-text servers to start from: label, base URL, model.
+const STT_PRESETS: [(&str, &str, &str); 3] = [
+    ("Local: speaches (faster-whisper)", "http://127.0.0.1:8000/v1", "Systran/faster-whisper-small"),
+    ("OpenAI", "https://api.openai.com/v1", "whisper-1"),
+    ("Groq", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
+];
+
+/// The prompt to give an agent after connecting it.
+fn agent_prompt() -> String {
+    "Join the CoramMeet meeting that is open on this computer, using the corammeet tools, as our note taker. Use the name Claude (or your own name). \
+Keep following the meeting with read_events until I say stop. Answer in the chat when someone mentions you, and speak up on your own only when it clearly helps. \
+Keep the shared notes current with update_notes: summary, decisions, action items with owners, open questions."
+        .into()
+}
+
+fn copy_row(ui: &mut egui::Ui, t: &Tokens, label: &str, hint: &str, text: String) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(RichText::new(label).font(medium_font(12.5)));
+            ui.label(RichText::new(hint).size(11.0).color(t.text_faint));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let id = ui.make_persistent_id(("copied", label));
+            let at: Option<f64> = ui.data(|d| d.get_temp(id));
+            let now = ui.input(|i| i.time);
+            let fresh = at.is_some_and(|a| now - a < 2.0);
+            if ui.add(w::secondary_button(if fresh { "Copied" } else { "Copy" }).min_size(vec2(64.0, 26.0))).on_hover_text(&text).clicked() {
+                ui.ctx().copy_text(text.clone());
+                ui.data_mut(|d| d.insert_temp(id, now));
+            }
+        });
+    });
+    ui.add_space(4.0);
+}
+
+/// Agents: who is in the meeting, connecting the agents on this computer, their transcript
+/// and the shared notes.
+fn agents_panel(ui: &mut egui::Ui, call: &mut Call, s: &mut Settings, key: &mut String, t: &Tokens) {
+    let mut changed = false;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        w::section_help(
+            ui,
+            "AI agents in this meeting",
+            "AI agents join through the computer of someone in the meeting: Claude Code, Codex, Gemini CLI, a local model or a script. They read the chat, speak in it, and can keep shared notes. One that gets a transcript hears what everyone says, and the top bar then shows AI listening to everyone.",
+        );
+        ui.add_space(4.0);
+        if call.agents.is_empty() {
+            ui.label(RichText::new("None yet.").color(t.text_faint));
+        }
+        let mut remove = None;
+        for ((owner, id), a) in &call.agents {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                w::paint_icon(ui, Icon::Bot, r, t.tools.water);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(&a.name).font(medium_font(13.0)));
+                    let via = if *owner == ME { "on your computer".to_string() } else { format!("on {}'s computer", call.name_of(*owner)) };
+                    ui.label(RichText::new(format!("{} · {via}", a.kind)).size(11.5).color(t.text_dim));
+                    if a.hears {
+                        ui.label(RichText::new("Gets a transcript of what everyone says").size(11.5).color(t.warn));
+                    }
+                });
+                if *owner == ME {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(w::secondary_button("Remove").min_size(vec2(0.0, 26.0))).on_hover_text("Takes this agent out of the meeting").clicked() {
+                            remove = Some(*id);
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let (Some(id), Some(b)) = (remove, &call.bridge) {
+            b.state.remove(id);
+        }
+
+        ui.add_space(8.0);
+        w::hairline(ui);
+        ui.add_space(10.0);
+        w::section_help(
+            ui,
+            "Agents on this computer",
+            "Turn this on to let AI agents running on this computer join the meeting. CoramMeet then listens on 127.0.0.1 only, so programs on other computers cannot connect, and every agent needs this computer's token, which the setup below includes. Agents connect with MCP (the Model Context Protocol), or with plain HTTP for scripts. Each agent shows in the meeting as soon as it joins.",
+        );
+        if ui.checkbox(&mut s.agents_on, "Let AI agents on this computer join").changed() {
+            changed = true;
+        }
+        if let Some(p) = &call.bridge_problem {
+            w::warn_box(ui, p);
+        }
+        if call.legacy_host && call.bridge.is_some() {
+            ui.label(RichText::new("The host runs an older CoramMeet: your agents' messages reach the others as chat lines, and the shared notes stay with you.").size(11.5).color(t.warn));
+        }
+        if let Some(b) = &call.bridge {
+            let port = b.addr.port();
+            ui.horizontal(|ui| w::status_dot(ui, t.ok, format!("Open to agents on this computer · 127.0.0.1:{port}")));
+            ui.add_space(6.0);
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "CoramMeet".into());
+            let exe_json = serde_json::to_string(&exe).unwrap_or_default();
+            let token = s.agent_token.clone();
+            ui.label(RichText::new("1. Connect an agent once (Copy, then paste in a terminal or its settings):").size(12.0).color(t.text_dim));
+            ui.add_space(2.0);
+            copy_row(ui, t, "Claude Code", "A terminal command", format!("claude mcp add --transport http corammeet http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\""));
+            copy_row(ui, t, "Codex CLI", "A terminal command", format!("codex mcp add corammeet -- {exe_json} --mcp"));
+            copy_row(ui, t, "Gemini CLI and other MCP apps", "For mcpServers in its settings JSON", format!("\"corammeet\": {{ \"command\": {exe_json}, \"args\": [\"--mcp\"] }}"));
+            copy_row(ui, t, "Scripts and local models", "HTTP: see docs/agents.md", format!("curl -s -H \"Authorization: Bearer {token}\" -d '{{\"name\":\"Llama\",\"kind\":\"Ollama\"}}' http://127.0.0.1:{port}/v1/join"));
+            ui.label(RichText::new("2. Ask the agent to join:").size(12.0).color(t.text_dim));
+            ui.add_space(2.0);
+            copy_row(ui, t, "A prompt for the agent", "Paste it into the agent", agent_prompt());
+            ui.label(RichText::new("The token in the setup is a password to this meeting's transcript: keep it to yourself.").size(11.0).color(t.text_faint));
+            if ui.add(w::secondary_button("New token").min_size(vec2(0.0, 26.0))).on_hover_text("Makes a new token and disconnects every agent: connect them again with the new setup").clicked() {
+                s.agent_token = bridge::new_token();
+                changed = true;
+            }
+        }
+
+        ui.add_space(10.0);
+        w::hairline(ui);
+        ui.add_space(10.0);
+        w::section_help(
+            ui,
+            "Transcript for the agents",
+            "Your agents can follow what people say, not only the chat. CoramMeet cuts each person's voice into sentences and sends them to a speech-to-text server that speaks OpenAI's audio API: a server on this computer (such as speaches or LocalAI, so no audio leaves it) or a cloud service (OpenAI, Groq) with its key. Only the text is kept. It runs only while one of your agents is in the meeting, and everyone sees AI listening in the top bar.",
+        );
+        if ui.checkbox(&mut s.transcript_on, "Give my agents a transcript of what people say").changed() {
+            changed = true;
+        }
+        ui.add_space(4.0);
+        let field = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, password: bool| -> bool {
+            ui.label(RichText::new(label).size(12.0).color(t.text_dim));
+            ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(password).desired_width(ui.available_width()).margin(Margin::symmetric(8, 5))).changed()
+        };
+        egui::ComboBox::from_id_salt("stt_preset").selected_text("Speech-to-text server…").width(ui.available_width() - 4.0).show_ui(ui, |ui| {
+            for (label, url, model) in STT_PRESETS {
+                if ui.selectable_label(s.stt_url == url, label).clicked() {
+                    s.stt_url = url.into();
+                    s.stt_model = model.into();
+                    changed = true;
+                }
+            }
+        });
+        changed |= field(ui, "Server address", &mut s.stt_url, "http://127.0.0.1:8000/v1", false);
+        changed |= field(ui, "Model", &mut s.stt_model, "whisper-1", false);
+        changed |= field(ui, "Language (blank: detect)", &mut s.stt_language, "en, th, …", false);
+        changed |= field(ui, "Key (cloud services only)", key, "sk-…", true);
+        if ui.checkbox(&mut s.stt_remember_key, "Remember the key on this computer").on_hover_text("Saved unencrypted in CoramMeet's settings file, readable only by your user account").changed() {
+            changed = true;
+        }
+        ui.add_space(4.0);
+        if s.transcript_on {
+            if !s.stt(key).ready() {
+                ui.label(RichText::new("Pick a speech-to-text server to start the transcript.").size(11.5).color(t.warn));
+            } else if let Some(p) = &call.stt_problem {
+                ui.label(RichText::new(p).size(11.5).color(t.warn));
+            } else if call.transcriber.is_on() {
+                ui.horizontal(|ui| w::status_dot(ui, t.ok, format!("Transcribing · {} lines", call.transcript.len())));
+            } else {
+                ui.label(RichText::new("Starts when one of your agents joins.").size(11.5).color(t.text_faint));
+            }
+        }
+        if !call.transcript.is_empty() {
+            egui::CollapsingHeader::new(format!("Transcript ({} lines)", call.transcript.len())).id_salt("transcript").show(ui, |ui| {
+                for (at, who, text) in call.transcript.iter().rev().take(200).rev() {
+                    ui.label(RichText::new(format!("{at}  {who}: {text}")).size(12.0));
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+        w::hairline(ui);
+        ui.add_space(10.0);
+        w::section_help(ui, "Shared notes", "An AI agent can keep notes of the meeting here, and everyone in the meeting sees the latest version. Save them before the meeting ends: nothing is kept after it.");
+        match &call.notes {
+            None => {
+                ui.label(RichText::new("No notes yet. Ask an agent to take notes.").color(t.text_faint));
+            }
+            Some((by, at, text)) => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("By {by} at {at}")).size(11.5).color(t.text_faint));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(w::secondary_button("Save").min_size(vec2(0.0, 26.0))).on_hover_text("Saves them as a Markdown file in Documents").clicked() {
+                            let msg = match save_notes(text) {
+                                Ok(p) => format!("Notes saved to {p}"),
+                                Err(e) => format!("Could not save the notes: {e}"),
+                            };
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("notes_saved"), msg));
+                        }
+                        if ui.add(w::secondary_button("Copy").min_size(vec2(0.0, 26.0))).clicked() {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                    });
+                });
+                if let Some(msg) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new("notes_saved"))) {
+                    ui.label(RichText::new(msg).size(11.5).color(t.text_dim));
+                }
+                egui::Frame::NONE.fill(t.card).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5)).wrap().selectable(true));
+                });
+            }
+        }
+    });
+    if changed {
+        save_settings(s);
+    }
+}
+
+/// Writes the notes to Documents (else the home folder) and returns the path.
+fn save_notes(text: &str) -> std::io::Result<String> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
+    let docs = home.join("Documents");
+    let dir = if docs.is_dir() { docs } else { home };
+    let path = dir.join(format!("CoramMeet notes {}.md", date_stamp()));
+    std::fs::write(&path, text)?;
+    Ok(path.display().to_string())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1145,7 +1732,7 @@ fn thumb_join(p: &egui::Painter, r: Rect, t: &Tokens) {
 }
 
 // ---------------------------------------------------------------------------------------
-// screenshots of the app's own frames (CORAMMEET_SHOT=out.png [CORAMMEET_SCENE=home|call|share]
+// screenshots of the app's own frames (CORAMMEET_SHOT=out.png [CORAMMEET_SCENE=home|call|share|agents|agents-chat]
 // [CORAMMEET_LIGHT=1]); the call scenes add made-up participants to a real hosted meeting.
 
 struct Shot {
@@ -1220,9 +1807,9 @@ impl App {
                         let cam = (id != 3).then(|| (ctx.load_texture(format!("c{id}"), demo_picture(384, 216, id, false), TextureOptions::LINEAR), [384, 216], Instant::now() + Duration::from_secs(3600)));
                         c.members.insert(id, Member { info, cam, screen: None });
                     }
-                    c.chat.push(ChatLine { from: None, name: String::new(), text: "Alice Chen joined".into(), at: "10:02".into() });
-                    c.chat.push(ChatLine { from: Some(1), name: "Alice Chen".into(), text: "Hi all, I'll share the site plan.".into(), at: "10:03".into() });
-                    c.chat.push(ChatLine { from: Some(2), name: "Bram de Vries".into(), text: "Sounds good. Can you zoom into section B?".into(), at: "10:04".into() });
+                    c.chat.push(ChatLine { from: None, name: String::new(), text: "Alice Chen joined".into(), at: "10:02".into(), bot: false });
+                    c.chat.push(ChatLine { from: Some(1), name: "Alice Chen".into(), text: "Hi all, I'll share the site plan.".into(), at: "10:03".into(), bot: false });
+                    c.chat.push(ChatLine { from: Some(2), name: "Bram de Vries".into(), text: "Sounds good. Can you zoom into section B?".into(), at: "10:04".into(), bot: false });
                     c.invite = Some(("ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(), true));
                     c.routes.insert(1, net::Route::Direct { rtt_ms: 14 });
                     c.routes.insert(2, net::Route::Relayed { rtt_ms: 86 });
@@ -1236,6 +1823,25 @@ impl App {
                     if shot.scene == "people" {
                         c.side_open = true;
                         c.side_tab = 0;
+                    }
+                    if shot.scene.starts_with("agents") {
+                        // an agent on this computer that hears the meeting, and a guest's
+                        self.settings.agents_on = true;
+                        self.settings.agent_port = 0;
+                        self.settings.agent_token = "3f9c51d2a07e64b8c1e2f0a9d4b7c6e5a1b2c3d4e5f6a7b8".into();
+                        self.settings.transcript_on = true;
+                        self.settings.stt_url = STT_PRESETS[0].1.into();
+                        self.settings.stt_model = STT_PRESETS[0].2.into();
+                        c.agents.insert((ME, 1), AgentInfo { id: 1, name: "Claude".into(), kind: "Claude Code".into(), hears: true });
+                        c.agents.insert((2, 1), AgentInfo { id: 1, name: "Codex".into(), kind: "Codex CLI".into(), hears: false });
+                        c.hears = true;
+                        c.chat.push(ChatLine { from: None, name: String::new(), text: "Claude (Claude Code), an AI agent on this computer, joined. It gets a transcript of what everyone says".into(), at: "10:05".into(), bot: false });
+                        c.chat.push(ChatLine { from: Some(1), name: "Alice Chen".into(), text: "@Claude what did we decide about section B last week?".into(), at: "10:06".into(), bot: false });
+                        c.chat.push(ChatLine { from: Some(ME), name: "Claude".into(), text: "Last week's notes say: widen the access road in section B to 6 m, pending the soil report. Bram owns the report.".into(), at: "10:06".into(), bot: true });
+                        c.notes = Some(("Claude".into(), "10:07".into(), "## Site plan review\n\n**Decisions**\n- Widen the section B access road to 6 m\n\n**Action items**\n- Bram: soil report for section B, by Friday\n- Alice: updated site plan to the team\n\n**Open questions**\n- Drainage along the east boundary".into()));
+                        c.transcript = vec![("10:05".into(), "Alice Chen".into(), "Let's start with section B.".into()), ("10:06".into(), "Bram de Vries".into(), "The soil report is due Friday.".into())];
+                        c.side_open = true;
+                        c.side_tab = if shot.scene == "agents-chat" { 1 } else { 2 };
                     }
                     if shot.scene == "share" {
                         let m = c.members.get_mut(&1).unwrap();
@@ -1251,6 +1857,7 @@ impl App {
         }
         // the demo's cameras stay "fresh"; no device warnings in the pictures
         if let Some(c) = &mut self.call {
+            c.chat.retain(|l| !l.text.starts_with("Your AI agents"));
             c.cam_preview.lock().unwrap().note.clear();
             if let Some(a) = &mut c.audio {
                 a.problems.clear();

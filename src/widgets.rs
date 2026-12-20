@@ -26,6 +26,7 @@ pub enum Icon {
     Send,
     Sun,
     Moon,
+    Bot,
 }
 
 const SVGS: &[(&str, &[u8])] = &[
@@ -41,6 +42,7 @@ const SVGS: &[(&str, &[u8])] = &[
     ("send", include_bytes!("../assets/icons/send.svg")),
     ("sun", include_bytes!("../assets/icons/sun.svg")),
     ("moon", include_bytes!("../assets/icons/moon.svg")),
+    ("bot", include_bytes!("../assets/icons/bot.svg")),
 ];
 
 impl Icon {
@@ -58,6 +60,7 @@ impl Icon {
             Icon::Send => "send",
             Icon::Sun => "sun",
             Icon::Moon => "moon",
+            Icon::Bot => "bot",
         }
     }
 }
@@ -145,13 +148,14 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], current: &mut usize) {
 }
 
 /// A small rounded label in a colour, on a tint of itself.
-pub fn chip(ui: &mut egui::Ui, text: &str, colour: Color32) {
+pub fn chip(ui: &mut egui::Ui, text: &str, colour: Color32) -> egui::Response {
     let t = tokens(ui);
     let font = FontId::proportional(11.0);
     let w = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), colour).size().x) + 14.0;
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click());
     ui.painter().rect_filled(r, CornerRadius::same(10), colour.gamma_multiply(if t.dark { 0.18 } else { 0.14 }));
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, font, colour);
+    resp
 }
 
 /// The primary action of a screen: white text on the accent.
